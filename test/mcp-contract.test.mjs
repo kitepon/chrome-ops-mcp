@@ -7,7 +7,7 @@ test('MCP stdio initializes and lists all 30 tools (24 original + 6 page-control
   const client=new Client({name:'chrome-ops-contract-test',version:'1.0.0'});
   try{
     await client.connect(new StdioClientTransport({command:process.execPath,args:['dist/index.js'],stderr:'pipe'}));
-    assert.equal(client.getServerVersion().version,'0.5.5-alpha.0');
+    assert.equal(client.getServerVersion().version,'0.6.0-alpha.0');
     const {tools}=await client.listTools();
     assert.equal(tools.length,30);
     const names=new Set(tools.map(tool=>tool.name));

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.0-alpha.0
+
+- Add six contracted HTTP(S) page-operation MCP tools (`tab_open`, `tab_close`,
+  `page_navigate`, `page_snapshot`, `page_interact`, `page_screenshot`) for
+  standalone and external browser consumers (total 30 MCP tools; existing 24
+  developer/DevTools/network/extension/settings tools and separate `audit-read`
+  entry remain intact).
+- Enforce HTTP(S) / `about:blank` boundaries on page-operation tools: open tabs
+  in background by default in a normal non-incognito window, evaluate snapshots
+  and selectors in an isolated world (`chrome-ops-page`) with
+  `<input type="password">` values redacted to `[REDACTED]`, and refuse
+  `chrome://`, `chrome-extension://`, `devtools://`, `file://`, incognito, and
+  audit-owned tabs.
+- Bump Bridge extension manifest to `0.4.0` so `npm run setup` automatically
+  reloads connected unpacked Bridges.
+- Update `docs/ARCHITECTURE.md` with the function/public-port map and data-flow
+  diagram, and update `SECURITY.md` and `README.md`.
+- Update locked `ws` and `cross-spawn` to patched releases (`npm audit --omit=dev`
+  reports 0 vulnerabilities).
+
 ## 0.5.5-alpha.0
 
 - Update the locked hono (4.13.21) and @hono/node-server (2.1.11) to patched releases.
