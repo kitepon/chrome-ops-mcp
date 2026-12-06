@@ -27,7 +27,7 @@ and closes only its new tab. This entry starts no MCP server and adds no MCP
 tool. Failed cleanup retains tab IDs only in `storage.session`. The output and
 failure contract are documented in [`AUDIT_READ.md`](AUDIT_READ.md).
 
-The extension remains responsible for tabs, page control (`tab_create`, `tab_close`, `page_navigate`, `page_snapshot`, `page_interact`, `page_screenshot`), CDP attach/detach, Runtime, Console, Network, WebSocket/SSE, installed-extension metadata, and supported Chrome settings.
+The extension remains responsible for tabs, page operations (`tab_open`, `tab_close`, `page_navigate`, `page_snapshot`, `page_interact`, `page_screenshot`), CDP attach/detach, Runtime, Console, Network, WebSocket/SSE, installed-extension metadata, and supported Chrome settings.
 
 Network secrets are redacted before crossing from the extension to the MCP process.
 
@@ -38,20 +38,20 @@ Network secrets are redacted before crossing from the extension to the MCP proce
 | MCP server | `src/index.ts` | Validates MCP tool arguments (Zod), routes Bridge calls and developer helper operations | Stdio MCP (`bin/chrome-ops-mcp.js`): 30 tools (`chrome_status`, `tabs_*`, `tab_*`, `page_*`, `devtools_*`, `console_read`, `network_*`, `websocket_messages`, `eventsource_messages`, `runtime_evaluate`, `extensions_*`, `extension_*`, `content_setting_*`) |
 | Bridge client | `src/bridge.ts` | Loopback WebSocket RPC client (`15s` per-call timeout) | `ws://127.0.0.1:32146` (`CHROME_OPS_HOST_URL`) |
 | Persistent Host | `src/host.ts` | Loopback-only WebSocket broker; enforces `Origin` checks and single-Bridge uniqueness | Extension port `127.0.0.1:32145`, client port `127.0.0.1:32146` |
-| Bridge extension | `extension/service-worker.js` | Owns Chrome extension APIs and CDP 1.3 (`chrome.debugger`); isolates `auditTabs`; redacts Network secrets | Bridge RPC methods (`tabs.*`, `page.*`, `devtools.*`, `network.*`, `extensions.*`, `settings.*`, `audit.read`) |
+| Bridge extension | `extension/service-worker.js` | Owns Chrome extension APIs and CDP 1.3 (`chrome.debugger`); isolates `auditTabs`; redacts Network secrets & password inputs | Bridge RPC methods (`tabs.*`, `page.*`, `devtools.*`, `network.*`, `extensions.*`, `settings.*`, `audit.read`) |
 | Native helper | `src/helper.ts`, `helper/`, `src/os/linux-helper.ts` | Narrow unpacked-extension developer operations only | `extension.dev.{load,reload,errors,remove}` |
 | Account audit entry | `bin/audit-read.js`, `src/audit-read.ts` | Standalone non-MCP read-only audit CLI | stdin service name -> bounded JSON (`audit.read`) |
 
-### Page-control ports (standalone & external browser consumers)
+### Page-operation ports (standalone & external browser consumers)
 
 | MCP tool | Bridge method | Input | Output | Boundary / guard |
 | --- | --- | --- | --- | --- |
-| `tab_create` | `tabs.create` | `{ url }` (`http:`/`https:` only) | `{ tabId, url, title }` | Rejects non-`http(s)` schemes before `chrome.tabs.create` |
-| `tab_close` | `tabs.close` | `{ tabId }` | `{ closed: true, tabId }` | Refuses `auditTabs`; detaches debugger and clears tab caches before `chrome.tabs.remove` |
-| `page_navigate` | `page.navigate` | `{ tabId, url }` (`http:`/`https:` only) | `{ tabId, url, frameId }` | Refuses `auditTabs`; rejects non-`http(s)` schemes; CDP `Page.navigate` |
-| `page_snapshot` | `page.snapshot` | `{ tabId }` | `{ url, title, text, interactive }` | Refuses `auditTabs`; CDP `Runtime.evaluate` (`text` <= 12000 chars, `interactive` <= 80 items) |
-| `page_interact` | `page.interact` | `{ tabId, action, selector?, text?, key?, x?, y?, deltaX?, deltaY? }` | `{ ok: true }` | Refuses `auditTabs`; `action` allowlist (`click`/`type`/`press`/`scroll`) via CDP `Runtime.evaluate` / `Input.*` |
-| `page_screenshot` | `page.screenshot` | `{ tabId, format?, quality? }` | `{ mime, base64 }` | Refuses `auditTabs`; CDP `Page.captureScreenshot` (default `jpeg`, quality `75`) |
+| `tab_open` | `tabs.open` | `{ url, active? }` (`http:`/`https:`/`about:blank`, default `active: false`) | `{ tabId, windowId, url, title, active }` | Opens in normal non-incognito profile window; rejects non-`http(s)`/`about:blank` schemes |
+| `tab_close` | `tabs.close` | `{ tabId }` | `{ closed: true, tabId }` | Refuses `auditTabs`, incognito, and non-`http(s)`/`about:blank` tabs; detaches debugger & clears tab caches |
+| `page_navigate` | `page.navigate` | `{ tabId, url, waitUntilComplete? }` (`http:`/`https:` only) | `{ tabId, url, title, frameId }` | Refuses `auditTabs`/incognito/restricted tabs; CDP `Page.navigate` with bounded completion wait |
+| `page_snapshot` | `page.snapshot` | `{ tabId, maxTextLength?, maxInteractive? }` | `{ tabId, url, title, text, interactive }` | Isolated world (`chrome-ops-page`), `<input type="password">` values `[REDACTED]`; refuses restricted/incognito/`auditTabs` |
+| `page_interact` | `page.interact` | `{ tabId, action, selector?, text?, key?, x?, y?, deltaX?, deltaY?, clear? }` | `{ ok: true, tabId, action }` | Selector resolution in isolated world + trusted CDP `Input.*` (`click`/`type`/`press`/`scroll`); refuses restricted/incognito/`auditTabs` |
+| `page_screenshot` | `page.screenshot` | `{ tabId, format?, quality?, fullPage? }` | `{ tabId, mime, base64 }` | CDP `Page.captureScreenshot` (`jpeg`/`png`/`webp`, default `jpeg` quality `75`); refuses restricted/incognito/`auditTabs` |
 
 ## Data-flow diagram
 
@@ -59,18 +59,18 @@ Network secrets are redacted before crossing from the extension to the MCP proce
 AI / External Consumer (e.g. Claude/Codex/Cursor/Grok or BellTeam browser external mode)
   │  MCP JSON-RPC over stdio (bin/chrome-ops-mcp.js)
   ▼
-src/index.ts (Zod schema & URL-scheme validation)
+src/index.ts (Zod schema validation)
   ├──► src/bridge.ts ──(ws://127.0.0.1:32146, no Origin)──► src/host.ts
   │                                                            │
   │                      (ws://127.0.0.1:32145, chrome-extension:// Origin, single Bridge)
   │                                                            ▼
   │                                              extension/service-worker.js
-  │                                                ├── chrome.tabs.* (list/activate/create/close)
+  │                                                ├── chrome.tabs.* (list/activate/open/close; normal window only)
   │                                                ├── chrome.debugger CDP 1.3 (attach/detach/reload/
-  │                                                │     navigate/snapshot/interact/screenshot/evaluate/
-  │                                                │     console & redacted network capture)
+  │                                                │     navigate/isolated-world snapshot+interact/screenshot/
+  │                                                │     evaluate/console & redacted network capture)
   │                                                ├── chrome.management.* / chrome.contentSettings.*
-  │                                                └── auditTabs (isolated; never exposed to general calls)
+  │                                                └── auditTabs / incognito / chrome:// tabs (refused for page-ops)
   │
   └──► src/helper.ts ──► OS native helper (macOS Swift / Windows PS7 / Linux unix socket)
                            └── extension.dev.{load,reload,errors,remove} only
