@@ -402,47 +402,142 @@ async function ensureAttached(tabId) {
     await Promise.all(["Runtime.enable","Log.enable","Network.enable"].map(m => chrome.debugger.sendCommand({ tabId }, m)));
   }
 }
-function assertHttpUrl(raw) {
+function assertExternalPageUrl(rawUrl, { allowBlank = false } = {}) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) throw new Error("A non-empty URL is required");
+  const trimmed = rawUrl.trim();
+  if (allowBlank && trimmed === "about:blank") return "about:blank";
   let parsed;
-  try { parsed = new URL(raw); } catch { throw new Error("Only http and https URLs are allowed"); }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("Only http and https URLs are allowed");
+  try { parsed = new URL(trimmed); } catch { throw new Error("Invalid URL"); }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported URL protocol for page operations: ${parsed.protocol}`);
+  }
   return parsed.href;
 }
-function checkEvalException(result) {
-  const details = result?.exceptionDetails;
-  if (!details) return result;
-  throw new Error(details.exception?.description || details.text || "Runtime.evaluate failed");
+async function assertOperableTab(tabId, { allowBlank = false } = {}) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab || tab.incognito) throw new Error("Page operations are not allowed on incognito tabs");
+  const current = tab.url || tab.pendingUrl || "";
+  if (allowBlank && (current === "" || current === "about:blank")) return tab;
+  let parsed;
+  try { parsed = new URL(current); } catch { throw new Error("Target tab does not have an operable HTTP(S) URL"); }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Page operations are refused on ${parsed.protocol} tabs`);
+  }
+  return tab;
 }
-const INTERACT_KEY_CODES = Object.freeze({ Enter:13, Backspace:8, Tab:9, Escape:27, ArrowLeft:37, ArrowUp:38, ArrowRight:39, ArrowDown:40 });
-const SNAPSHOT_EXPRESSION = `(() => ({
-  url: location.href,
-  title: document.title,
-  text: (document.body?.innerText || "").slice(0, 12000),
-  interactive: Array.from(document.querySelectorAll('a,button,input,select,textarea,[role="button"]')).slice(0, 80).map((el, i) => ({
-    index: i,
-    tag: el.tagName.toLowerCase(),
-    type: el.getAttribute("type") || "",
-    text: (el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").trim().slice(0, 80),
-    id: el.id || "",
-    name: el.getAttribute("name") || ""
-  }))
-}))()`;
-
+async function selectNormalWindow() {
+  if (chrome.extension.inIncognitoContext) throw new Error("Chrome Ops Bridge is running in an incognito profile");
+  const windows = (await chrome.windows.getAll({ windowTypes:["normal"] })).filter(w => !w.incognito);
+  const last = windows.length ? await chrome.windows.getLastFocused({ windowTypes:["normal"] }) : null;
+  const target = last && !last.incognito && windows.some(w => w.id === last.id)
+    ? last : windows.length === 1 ? windows[0] : null;
+  if (windows.length && !target) throw new Error("The Bridge profile has multiple Chrome windows and no unique last-focused normal window");
+  return target;
+}
+async function isolatedPageEvaluate(tabId, expression) {
+  await ensureAttached(tabId);
+  await chrome.debugger.sendCommand({ tabId }, "Page.enable");
+  const { frameTree } = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree");
+  if (typeof frameTree?.frame?.id !== "string" || !frameTree.frame.id) throw new Error("No top frame available");
+  const { executionContextId } = await chrome.debugger.sendCommand({ tabId }, "Page.createIsolatedWorld", {
+    frameId:frameTree.frame.id, worldName:"chrome-ops-page",
+  });
+  if (!Number.isInteger(executionContextId) || executionContextId <= 0) throw new Error("Failed to create isolated page context");
+  const evaluated = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+    expression, contextId:executionContextId, returnByValue:true, awaitPromise:true,
+  });
+  if (evaluated?.exceptionDetails) {
+    throw new Error(evaluated.exceptionDetails.exception?.description || evaluated.exceptionDetails.text || "Page operation failed");
+  }
+  return evaluated?.result?.value;
+}
+function snapshotDomProjection(maxTextLength, maxInteractive) {
+  const visible = node => !!node && !node.closest('[hidden], [aria-hidden="true"]') &&
+    (typeof node.getClientRects !== "function" || node.getClientRects().length > 0);
+  const cssEscape = value => typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(value) : String(value).replace(/[^A-Za-z0-9_-]/g, "\\$&");
+  const buildSelector = (el, index) => {
+    if (el.id) return `#${cssEscape(el.id)}`;
+    const testId = el.getAttribute("data-testid");
+    if (testId) return `[data-testid="${String(testId).replace(/"/g, '\\"')}"]`;
+    const name = el.getAttribute("name");
+    if (name) return `${el.tagName.toLowerCase()}[name="${String(name).replace(/"/g, '\\"')}"]`;
+    return `(${el.tagName.toLowerCase()})[${index}]`;
+  };
+  const nodes = [...document.querySelectorAll('a[href], button, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [role="menuitem"]')];
+  const interactive = [];
+  for (const el of nodes) {
+    if (!visible(el)) continue;
+    const tag = el.tagName.toLowerCase();
+    const inputType = (el.getAttribute("type") || "").toLowerCase();
+    const isPassword = tag === "input" && inputType === "password";
+    const rawLabel = isPassword
+      ? (el.getAttribute("aria-label") || el.getAttribute("placeholder") || "[REDACTED]")
+      : (el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "");
+    const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : { x:0, y:0, width:0, height:0 };
+    interactive.push({
+      index:interactive.length,
+      tag,
+      type:inputType,
+      role:el.getAttribute("role") || "",
+      text:String(rawLabel).trim().slice(0, 120),
+      value:isPassword ? "[REDACTED]" : undefined,
+      selector:buildSelector(el, interactive.length),
+      id:el.id || "",
+      name:el.getAttribute("name") || "",
+      href:tag === "a" ? (el.getAttribute("href") || "") : "",
+      disabled:Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"),
+      rect:{ x:Math.round(rect.x), y:Math.round(rect.y), width:Math.round(rect.width), height:Math.round(rect.height) },
+    });
+    if (interactive.length >= maxInteractive) break;
+  }
+  const bodyText = typeof document.body?.innerText === "string" ? document.body.innerText : (document.body?.textContent || "");
+  return {
+    url:location.href,
+    title:document.title || "",
+    text:bodyText.slice(0, maxTextLength),
+    interactive,
+  };
+}
+function keyVirtualCode(key) {
+  switch (key) {
+    case "Backspace": return 8;
+    case "Tab": return 9;
+    case "Enter": return 13;
+    case "Escape": return 27;
+    case "Space": case " ": return 32;
+    case "ArrowLeft": return 37;
+    case "ArrowUp": return 38;
+    case "ArrowRight": return 39;
+    case "ArrowDown": return 40;
+    default: return 0;
+  }
+}
 async function dispatch(method, p) {
   if (Number.isInteger(p.tabId) && auditTabs.has(p.tabId)) throw new Error("Audit tabs are private to their read request");
   switch (method) {
     case "audit.read": return auditRead(p);
     case "tabs.list": return (await chrome.tabs.query({})).map(t => ({ id:t.id, title:t.title, url:t.url, active:t.active, windowId:t.windowId }));
     case "tabs.activate": await chrome.tabs.update(p.tabId, { active:true }); return { ok:true };
-    case "tabs.create": {
-      const url = assertHttpUrl(p.url);
-      const tab = await chrome.tabs.create({ url, active:true });
-      if (!Number.isInteger(tab?.id)) throw new Error("Chrome did not return a tab ID");
-      return { tabId:tab.id, url:tab.url || tab.pendingUrl || url, title:tab.title || url };
+    case "tabs.open": {
+      const url = assertExternalPageUrl(p.url ?? "about:blank", { allowBlank:true });
+      const active = Boolean(p.active);
+      const target = await selectNormalWindow();
+      let tab;
+      if (target) {
+        tab = await chrome.tabs.create({ windowId:target.id, url, active });
+      } else {
+        const created = await chrome.windows.create({ url, focused:active, incognito:false });
+        const matches = await chrome.tabs.query({ windowId:created.id });
+        tab = matches[0];
+      }
+      if (!tab || !Number.isInteger(tab.id)) throw new Error("Chrome did not return a tab ID for tabs.open");
+      return { tabId:tab.id, windowId:tab.windowId, url:tab.url || url, title:tab.title || "", active:Boolean(tab.active) };
     }
     case "tabs.close": {
+      await assertOperableTab(p.tabId, { allowBlank:true });
       if (attached.has(p.tabId)) {
-        try { await chrome.debugger.detach({ tabId:p.tabId }); } catch { /* Tab may already be closing. */ }
+        try { await chrome.debugger.detach({ tabId:p.tabId }); } catch {}
         attached.delete(p.tabId);
       }
       consoleEntries.delete(p.tabId);
@@ -452,65 +547,82 @@ async function dispatch(method, p) {
       return { closed:true, tabId:p.tabId };
     }
     case "page.navigate": {
-      const url = assertHttpUrl(p.url);
+      const url = assertExternalPageUrl(p.url, { allowBlank:false });
+      await assertOperableTab(p.tabId, { allowBlank:true });
       await ensureAttached(p.tabId);
+      await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.enable");
       const nav = await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.navigate", { url });
       if (nav?.errorText) throw new Error(`Navigation failed: ${nav.errorText}`);
-      return { tabId:p.tabId, url, frameId:nav?.frameId ?? null };
+      let current = await chrome.tabs.get(p.tabId);
+      if (p.waitUntilComplete !== false) {
+        for (let i = 0; i < 50; i++) {
+          current = await chrome.tabs.get(p.tabId);
+          if (current.status === "complete" && !current.pendingUrl) break;
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+      }
+      return { tabId:p.tabId, url:current.url || url, title:current.title || "", frameId:nav?.frameId ?? null };
     }
     case "page.snapshot": {
-      await ensureAttached(p.tabId);
-      const res = checkEvalException(await chrome.debugger.sendCommand({ tabId:p.tabId }, "Runtime.evaluate", {
-        expression:SNAPSHOT_EXPRESSION,
-        returnByValue:true,
-      }));
-      return res?.result?.value ?? { url:"", title:"", text:"", interactive:[] };
+      await assertOperableTab(p.tabId, { allowBlank:true });
+      const maxText = Number.isInteger(p.maxTextLength) ? Math.min(50000, Math.max(200, p.maxTextLength)) : 12000;
+      const maxItems = Number.isInteger(p.maxInteractive) ? Math.min(200, Math.max(1, p.maxInteractive)) : 80;
+      const snap = await isolatedPageEvaluate(p.tabId, `(${snapshotDomProjection.toString()})(${maxText}, ${maxItems})`);
+      return { tabId:p.tabId, ...(snap || { url:"", title:"", text:"", interactive:[] }) };
     }
     case "page.interact": {
+      await assertOperableTab(p.tabId, { allowBlank:false });
       await ensureAttached(p.tabId);
-      const send = (cmd, params) => chrome.debugger.sendCommand({ tabId:p.tabId }, cmd, params);
+      let point = typeof p.x === "number" && typeof p.y === "number" ? { x:p.x, y:p.y } : null;
+      if (typeof p.selector === "string" && p.selector.trim()) {
+        const resolved = await isolatedPageEvaluate(p.tabId, `(() => {
+          const el = document.querySelector(${JSON.stringify(p.selector)});
+          if (!el) throw new Error("Selector not found: " + ${JSON.stringify(p.selector)});
+          if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block:"center", inline:"center" });
+          if (typeof el.focus === "function") el.focus();
+          if (${Boolean(p.clear)} && ("value" in el)) {
+            el.value = "";
+            el.dispatchEvent(new Event("input", { bubbles:true }));
+          }
+          const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : { left:0, top:0, width:0, height:0 };
+          return { x:Math.round(r.left + r.width / 2), y:Math.round(r.top + r.height / 2) };
+        })()`);
+        if (resolved && typeof resolved.x === "number" && typeof resolved.y === "number") point = resolved;
+      }
       if (p.action === "click") {
-        if (typeof p.selector === "string" && p.selector) {
-          checkEvalException(await send("Runtime.evaluate", {
-            expression:`(() => { const el = document.querySelector(${JSON.stringify(p.selector)}); if (!el) throw new Error("Selector not found"); el.focus?.(); el.click(); return true; })()`,
-            awaitPromise:true,
-            returnByValue:true,
-          }));
-        } else if (typeof p.x === "number" && typeof p.y === "number") {
-          await send("Input.dispatchMouseEvent", { type:"mousePressed", x:p.x, y:p.y, button:"left", clickCount:1 });
-          await send("Input.dispatchMouseEvent", { type:"mouseReleased", x:p.x, y:p.y, button:"left", clickCount:1 });
-        } else {
-          throw new Error("click requires selector or numeric x and y");
-        }
+        if (!point) throw new Error("page_interact click requires either selector or (x, y) coordinates");
+        await chrome.debugger.sendCommand({ tabId:p.tabId }, "Input.dispatchMouseEvent", { type:"mousePressed", x:point.x, y:point.y, button:"left", clickCount:1 });
+        await chrome.debugger.sendCommand({ tabId:p.tabId }, "Input.dispatchMouseEvent", { type:"mouseReleased", x:point.x, y:point.y, button:"left", clickCount:1 });
       } else if (p.action === "type") {
-        const hasSelector = typeof p.selector === "string" && p.selector.length > 0;
-        const hasText = typeof p.text === "string";
-        if (!hasSelector && !hasText) throw new Error("type requires text or selector");
-        if (hasSelector) {
-          checkEvalException(await send("Runtime.evaluate", {
-            expression:`(() => { const el = document.querySelector(${JSON.stringify(p.selector)}); if (!el) throw new Error("Selector not found"); el.focus(); if ("value" in el) { el.value = ""; el.dispatchEvent(new Event("input", { bubbles:true })); } return true; })()`,
-            returnByValue:true,
-          }));
-        }
-        if (hasText) await send("Input.insertText", { text:p.text });
+        if (typeof p.text !== "string") throw new Error("page_interact type requires text");
+        await chrome.debugger.sendCommand({ tabId:p.tabId }, "Input.insertText", { text:p.text });
       } else if (p.action === "press") {
         const key = typeof p.key === "string" && p.key ? p.key : "Enter";
-        const code = INTERACT_KEY_CODES[key] ?? 0;
-        await send("Input.dispatchKeyEvent", { type:"keyDown", key, windowsVirtualKeyCode:code });
-        await send("Input.dispatchKeyEvent", { type:"keyUp", key, windowsVirtualKeyCode:code });
+        const windowsVirtualKeyCode = keyVirtualCode(key);
+        await chrome.debugger.sendCommand({ tabId:p.tabId }, "Input.dispatchKeyEvent", { type:"keyDown", key, windowsVirtualKeyCode });
+        await chrome.debugger.sendCommand({ tabId:p.tabId }, "Input.dispatchKeyEvent", { type:"keyUp", key, windowsVirtualKeyCode });
       } else if (p.action === "scroll") {
-        await send("Input.dispatchMouseEvent", { type:"mouseWheel", x:p.x ?? 400, y:p.y ?? 300, deltaX:p.deltaX ?? 0, deltaY:p.deltaY ?? 300 });
+        const x = point?.x ?? 400, y = point?.y ?? 300;
+        await chrome.debugger.sendCommand({ tabId:p.tabId }, "Input.dispatchMouseEvent", {
+          type:"mouseWheel", x, y, deltaX:typeof p.deltaX === "number" ? p.deltaX : 0, deltaY:typeof p.deltaY === "number" ? p.deltaY : 300,
+        });
       } else {
-        throw new Error(`Unsupported interact action: ${p.action}`);
+        throw new Error(`Unsupported page_interact action: ${p.action}`);
       }
-      return { ok:true };
+      return { ok:true, tabId:p.tabId, action:p.action };
     }
     case "page.screenshot": {
+      await assertOperableTab(p.tabId, { allowBlank:false });
       await ensureAttached(p.tabId);
-      const format = p.format === "png" ? "png" : "jpeg";
-      const params = format === "jpeg" ? { format, quality:Number.isInteger(p.quality) ? p.quality : 75 } : { format };
-      const { data } = await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.captureScreenshot", params);
-      return { mime:format === "png" ? "image/png" : "image/jpeg", base64:data };
+      await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.enable");
+      const format = ["jpeg", "png", "webp"].includes(p.format) ? p.format : "jpeg";
+      const quality = format === "png" ? undefined : (Number.isInteger(p.quality) ? Math.min(100, Math.max(1, p.quality)) : 75);
+      const shot = await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.captureScreenshot", {
+        format,
+        ...(quality !== undefined ? { quality } : {}),
+        ...(p.fullPage === true ? { captureBeyondViewport:true } : {}),
+      });
+      return { tabId:p.tabId, mime:`image/${format}`, base64:shot?.data ?? "" };
     }
     case "devtools.attach": await ensureAttached(p.tabId); return { attached:true, tabId:p.tabId };
     case "devtools.detach": if (attached.has(p.tabId)) await chrome.debugger.detach({tabId:p.tabId}); attached.delete(p.tabId); return { attached:false };

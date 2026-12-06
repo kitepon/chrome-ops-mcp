@@ -11,7 +11,7 @@ test('MCP stdio initializes and lists all 30 tools (24 original + 6 page-control
     const {tools}=await client.listTools();
     assert.equal(tools.length,30);
     const names=new Set(tools.map(tool=>tool.name));
-    for(const name of ['tab_create','tab_close','page_navigate','page_snapshot','page_interact','page_screenshot','extension_dev_load','extension_dev_reload','extension_dev_errors','extension_dev_remove']){
+    for(const name of ['tab_open','tab_close','page_navigate','page_snapshot','page_interact','page_screenshot','extension_dev_load','extension_dev_reload','extension_dev_errors','extension_dev_remove']){
       assert.ok(names.has(name),`missing expected tool ${name}`);
     }
     assert.ok(!tools.some(tool=>tool.name.includes('audit')));
