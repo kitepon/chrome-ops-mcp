@@ -70,6 +70,7 @@ See `docs/ARCHITECTURE.md` for the contracts between them.
 
 ## Core MCP tools
 
+- Page operations (`http:` / `https:` tabs): `tab_open`, `tab_close`, `page_navigate`, `page_snapshot`, `page_interact`, `page_screenshot`
 - DevTools: `devtools_attach`, `console_read`, `runtime_evaluate`, `page_reload`
 - Network: `network_requests`, `network_failures`, `network_response_body`, `websocket_messages`, `eventsource_messages`
 - Extensions: `extensions_list`, `extension_get`, `extension_set_enabled`

@@ -51,6 +51,28 @@ const developerOperation=async(operation:"reload"|"errors"|"remove",id:string)=>
 server.tool("chrome_status", "Check whether Chrome Ops Host and the Chrome extension are connected.", {}, async () => text(await bridge.status()));
 proxy("tabs_list", "List Chrome tabs and their ids, URLs, titles and active state.", {}, "tabs.list");
 proxy("tab_activate", "Activate a Chrome tab by id.", { tabId: z.number().int() }, "tabs.activate");
+proxy("tab_open", "Open a new HTTP(S) or about:blank tab in the connected Chrome profile (background by default).", { url: z.string().min(1), active: z.boolean().optional() }, "tabs.open");
+proxy("tab_close", "Close an HTTP(S) or about:blank Chrome tab by id.", { tabId: z.number().int() }, "tabs.close");
+proxy("page_navigate", "Navigate an existing HTTP(S) or about:blank tab to an HTTP(S) URL via CDP.", { tabId: z.number().int(), url: z.string().url(), waitUntilComplete: z.boolean().optional() }, "page.navigate");
+proxy("page_snapshot", "Read a structured DOM/interactive snapshot of an HTTP(S) tab in an isolated world (password values redacted).", { tabId: z.number().int(), maxTextLength: z.number().int().min(200).max(50000).optional(), maxInteractive: z.number().int().min(1).max(200).optional() }, "page.snapshot");
+proxy("page_interact", "Perform trusted CDP click, type, press, or scroll actions on an HTTP(S) tab.", {
+  tabId: z.number().int(),
+  action: z.enum(["click", "type", "press", "scroll"]),
+  selector: z.string().min(1).optional(),
+  text: z.string().optional(),
+  key: z.string().min(1).optional(),
+  x: z.number().optional(),
+  y: z.number().optional(),
+  deltaX: z.number().optional(),
+  deltaY: z.number().optional(),
+  clear: z.boolean().optional(),
+}, "page.interact");
+proxy("page_screenshot", "Capture a JPEG, PNG, or WebP screenshot of an HTTP(S) tab via CDP.", {
+  tabId: z.number().int(),
+  format: z.enum(["jpeg", "png", "webp"]).optional(),
+  quality: z.number().int().min(1).max(100).optional(),
+  fullPage: z.boolean().optional(),
+}, "page.screenshot");
 proxy("devtools_attach", "Attach Chrome DevTools Protocol to a tab and start collecting Console, Log and Network events.", { tabId: z.number().int() }, "devtools.attach");
 proxy("devtools_detach", "Detach Chrome DevTools Protocol from a tab.", { tabId: z.number().int() }, "devtools.detach");
 proxy("console_read", "Read captured console/log entries for a tab.", { tabId: z.number().int(), clear: z.boolean().optional() }, "devtools.consoleRead");

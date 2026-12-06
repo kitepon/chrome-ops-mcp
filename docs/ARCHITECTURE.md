@@ -27,7 +27,7 @@ and closes only its new tab. This entry starts no MCP server and adds no MCP
 tool. Failed cleanup retains tab IDs only in `storage.session`. The output and
 failure contract are documented in [`AUDIT_READ.md`](AUDIT_READ.md).
 
-The extension remains responsible for tabs, CDP attach/detach, Runtime, Console, Network, WebSocket/SSE, installed-extension metadata, and supported Chrome settings.
+The extension remains responsible for tabs, HTTP(S) page navigation/snapshot/interaction/screenshot (`tab_open`, `tab_close`, `page_navigate`, `page_snapshot`, `page_interact`, `page_screenshot`), CDP attach/detach, Runtime, Console, Network, WebSocket/SSE, installed-extension metadata, and supported Chrome settings. Page-operation tools execute DOM reads in an isolated world (`chrome-ops-page`), redact password input values, and refuse internal `chrome://`, `chrome-extension://`, `devtools://`, and `file://` URLs.
 
 Network secrets are redacted before crossing from the extension to the MCP process.
 
