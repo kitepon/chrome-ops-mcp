@@ -402,12 +402,116 @@ async function ensureAttached(tabId) {
     await Promise.all(["Runtime.enable","Log.enable","Network.enable"].map(m => chrome.debugger.sendCommand({ tabId }, m)));
   }
 }
+function assertHttpUrl(raw) {
+  let parsed;
+  try { parsed = new URL(raw); } catch { throw new Error("Only http and https URLs are allowed"); }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("Only http and https URLs are allowed");
+  return parsed.href;
+}
+function checkEvalException(result) {
+  const details = result?.exceptionDetails;
+  if (!details) return result;
+  throw new Error(details.exception?.description || details.text || "Runtime.evaluate failed");
+}
+const INTERACT_KEY_CODES = Object.freeze({ Enter:13, Backspace:8, Tab:9, Escape:27, ArrowLeft:37, ArrowUp:38, ArrowRight:39, ArrowDown:40 });
+const SNAPSHOT_EXPRESSION = `(() => ({
+  url: location.href,
+  title: document.title,
+  text: (document.body?.innerText || "").slice(0, 12000),
+  interactive: Array.from(document.querySelectorAll('a,button,input,select,textarea,[role="button"]')).slice(0, 80).map((el, i) => ({
+    index: i,
+    tag: el.tagName.toLowerCase(),
+    type: el.getAttribute("type") || "",
+    text: (el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").trim().slice(0, 80),
+    id: el.id || "",
+    name: el.getAttribute("name") || ""
+  }))
+}))()`;
+
 async function dispatch(method, p) {
   if (Number.isInteger(p.tabId) && auditTabs.has(p.tabId)) throw new Error("Audit tabs are private to their read request");
   switch (method) {
     case "audit.read": return auditRead(p);
     case "tabs.list": return (await chrome.tabs.query({})).map(t => ({ id:t.id, title:t.title, url:t.url, active:t.active, windowId:t.windowId }));
     case "tabs.activate": await chrome.tabs.update(p.tabId, { active:true }); return { ok:true };
+    case "tabs.create": {
+      const url = assertHttpUrl(p.url);
+      const tab = await chrome.tabs.create({ url, active:true });
+      if (!Number.isInteger(tab?.id)) throw new Error("Chrome did not return a tab ID");
+      return { tabId:tab.id, url:tab.url || tab.pendingUrl || url, title:tab.title || url };
+    }
+    case "tabs.close": {
+      if (attached.has(p.tabId)) {
+        try { await chrome.debugger.detach({ tabId:p.tabId }); } catch { /* Tab may already be closing. */ }
+        attached.delete(p.tabId);
+      }
+      consoleEntries.delete(p.tabId);
+      networkEntries.delete(p.tabId);
+      requestIndex.delete(p.tabId);
+      await chrome.tabs.remove(p.tabId);
+      return { closed:true, tabId:p.tabId };
+    }
+    case "page.navigate": {
+      const url = assertHttpUrl(p.url);
+      await ensureAttached(p.tabId);
+      const nav = await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.navigate", { url });
+      if (nav?.errorText) throw new Error(`Navigation failed: ${nav.errorText}`);
+      return { tabId:p.tabId, url, frameId:nav?.frameId ?? null };
+    }
+    case "page.snapshot": {
+      await ensureAttached(p.tabId);
+      const res = checkEvalException(await chrome.debugger.sendCommand({ tabId:p.tabId }, "Runtime.evaluate", {
+        expression:SNAPSHOT_EXPRESSION,
+        returnByValue:true,
+      }));
+      return res?.result?.value ?? { url:"", title:"", text:"", interactive:[] };
+    }
+    case "page.interact": {
+      await ensureAttached(p.tabId);
+      const send = (cmd, params) => chrome.debugger.sendCommand({ tabId:p.tabId }, cmd, params);
+      if (p.action === "click") {
+        if (typeof p.selector === "string" && p.selector) {
+          checkEvalException(await send("Runtime.evaluate", {
+            expression:`(() => { const el = document.querySelector(${JSON.stringify(p.selector)}); if (!el) throw new Error("Selector not found"); el.focus?.(); el.click(); return true; })()`,
+            awaitPromise:true,
+            returnByValue:true,
+          }));
+        } else if (typeof p.x === "number" && typeof p.y === "number") {
+          await send("Input.dispatchMouseEvent", { type:"mousePressed", x:p.x, y:p.y, button:"left", clickCount:1 });
+          await send("Input.dispatchMouseEvent", { type:"mouseReleased", x:p.x, y:p.y, button:"left", clickCount:1 });
+        } else {
+          throw new Error("click requires selector or numeric x and y");
+        }
+      } else if (p.action === "type") {
+        const hasSelector = typeof p.selector === "string" && p.selector.length > 0;
+        const hasText = typeof p.text === "string";
+        if (!hasSelector && !hasText) throw new Error("type requires text or selector");
+        if (hasSelector) {
+          checkEvalException(await send("Runtime.evaluate", {
+            expression:`(() => { const el = document.querySelector(${JSON.stringify(p.selector)}); if (!el) throw new Error("Selector not found"); el.focus(); if ("value" in el) { el.value = ""; el.dispatchEvent(new Event("input", { bubbles:true })); } return true; })()`,
+            returnByValue:true,
+          }));
+        }
+        if (hasText) await send("Input.insertText", { text:p.text });
+      } else if (p.action === "press") {
+        const key = typeof p.key === "string" && p.key ? p.key : "Enter";
+        const code = INTERACT_KEY_CODES[key] ?? 0;
+        await send("Input.dispatchKeyEvent", { type:"keyDown", key, windowsVirtualKeyCode:code });
+        await send("Input.dispatchKeyEvent", { type:"keyUp", key, windowsVirtualKeyCode:code });
+      } else if (p.action === "scroll") {
+        await send("Input.dispatchMouseEvent", { type:"mouseWheel", x:p.x ?? 400, y:p.y ?? 300, deltaX:p.deltaX ?? 0, deltaY:p.deltaY ?? 300 });
+      } else {
+        throw new Error(`Unsupported interact action: ${p.action}`);
+      }
+      return { ok:true };
+    }
+    case "page.screenshot": {
+      await ensureAttached(p.tabId);
+      const format = p.format === "png" ? "png" : "jpeg";
+      const params = format === "jpeg" ? { format, quality:Number.isInteger(p.quality) ? p.quality : 75 } : { format };
+      const { data } = await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.captureScreenshot", params);
+      return { mime:format === "png" ? "image/png" : "image/jpeg", base64:data };
+    }
     case "devtools.attach": await ensureAttached(p.tabId); return { attached:true, tabId:p.tabId };
     case "devtools.detach": if (attached.has(p.tabId)) await chrome.debugger.detach({tabId:p.tabId}); attached.delete(p.tabId); return { attached:false };
     case "devtools.consoleRead": { const v = consoleEntries.get(p.tabId)||[]; if(p.clear) consoleEntries.set(p.tabId,[]); return v; }

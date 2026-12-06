@@ -48,9 +48,34 @@ const developerOperation=async(operation:"reload"|"errors"|"remove",id:string)=>
   return {action,session};
 };
 
+const httpUrl = z.string().url().refine(value => {
+  const protocol = new URL(value).protocol;
+  return protocol === "http:" || protocol === "https:";
+}, "Only http and https URLs are allowed");
+
 server.tool("chrome_status", "Check whether Chrome Ops Host and the Chrome extension are connected.", {}, async () => text(await bridge.status()));
 proxy("tabs_list", "List Chrome tabs and their ids, URLs, titles and active state.", {}, "tabs.list");
 proxy("tab_activate", "Activate a Chrome tab by id.", { tabId: z.number().int() }, "tabs.activate");
+proxy("tab_create", "Create a new Chrome tab at an http/https URL.", { url: httpUrl }, "tabs.create");
+proxy("tab_close", "Close a Chrome tab by id and detach any active debugger session.", { tabId: z.number().int() }, "tabs.close");
+proxy("page_navigate", "Navigate an inspected Chrome tab to an http/https URL through Chrome DevTools Protocol.", { tabId: z.number().int(), url: httpUrl }, "page.navigate");
+proxy("page_snapshot", "Read a bounded snapshot of the tab's URL, title, visible text, and interactive elements.", { tabId: z.number().int() }, "page.snapshot");
+proxy("page_interact", "Perform a click, type, key press, or scroll action in the tab through Chrome DevTools Protocol.", {
+  tabId: z.number().int(),
+  action: z.enum(["click", "type", "press", "scroll"]),
+  selector: z.string().optional(),
+  text: z.string().optional(),
+  key: z.string().optional(),
+  x: z.number().optional(),
+  y: z.number().optional(),
+  deltaX: z.number().optional(),
+  deltaY: z.number().optional(),
+}, "page.interact");
+proxy("page_screenshot", "Capture a screenshot of the tab as base64 JPEG or PNG.", {
+  tabId: z.number().int(),
+  format: z.enum(["jpeg", "png"]).optional(),
+  quality: z.number().int().min(1).max(100).optional(),
+}, "page.screenshot");
 proxy("devtools_attach", "Attach Chrome DevTools Protocol to a tab and start collecting Console, Log and Network events.", { tabId: z.number().int() }, "devtools.attach");
 proxy("devtools_detach", "Detach Chrome DevTools Protocol from a tab.", { tabId: z.number().int() }, "devtools.detach");
 proxy("console_read", "Read captured console/log entries for a tab.", { tabId: z.number().int(), clear: z.boolean().optional() }, "devtools.consoleRead");
