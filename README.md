@@ -70,7 +70,8 @@ See `docs/ARCHITECTURE.md` for the contracts between them.
 
 ## Core MCP tools
 
-- DevTools: `devtools_attach`, `console_read`, `runtime_evaluate`, `page_reload`
+- Tabs & page control: `tabs_list`, `tab_activate`, `tab_create`, `tab_close`, `page_navigate`, `page_snapshot`, `page_interact`, `page_screenshot`, `page_reload`
+- DevTools: `devtools_attach`, `devtools_detach`, `console_read`, `runtime_evaluate`
 - Network: `network_requests`, `network_failures`, `network_response_body`, `websocket_messages`, `eventsource_messages`
 - Extensions: `extensions_list`, `extension_get`, `extension_set_enabled`
 - Unpacked extension development: `extension_dev_load`, `extension_dev_reload`, `extension_dev_errors`, `extension_dev_remove`
