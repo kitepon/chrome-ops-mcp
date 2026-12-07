@@ -1,9 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { once } from "node:events";
-import { createRemoteGateServer } from "../dist/remote-gate.js";
+import { createRemoteGateServer, unwrapViaAuthSocket } from "../dist/remote-gate.js";
 import { createRemoteHttpServer, sha256Hex } from "../dist/remote-http.js";
 
 function req(port, { method = "GET", path = "/", headers = {}, body = null } = {}) {
@@ -229,5 +233,53 @@ test("OAuth 2.1 PKCE S256 + RFC 9728 + RFC 8707 + CF Access + no token passthrou
   } finally {
     gate.close();
     upstream.close();
+  }
+});
+
+test("unwrapViaAuthSocket unwraps blob via Unix socket / named pipe and fails closed on denial", async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "chrome-ops-auth-"));
+  const socketPath =
+    process.platform === "win32"
+      ? `\\\\.\\pipe\\chrome-ops-test-${process.pid}-${Date.now()}`
+      : path.join(tmpDir, "chrome-ops-mcp.sock");
+  const expectedPlain = "unwrapped-per-hop-token-xyz";
+  const seen = [];
+
+  const mockBroker = net.createServer(conn => {
+    let line = "";
+    conn.on("data", chunk => {
+      line += chunk.toString("utf8");
+      if (!line.includes("\n")) return;
+      const reqObj = JSON.parse(line.split("\n")[0]);
+      seen.push(reqObj);
+      if (reqObj.op === "unwrap" && reqObj.name === "chrome-ops-mcp" && reqObj.data === "WRAPPED_OK" && reqObj.aad === "chrome-ops-mcp:hop-token") {
+        conn.end(JSON.stringify({ outcome: "granted", data: Buffer.from(expectedPlain, "utf8").toString("base64") }) + "\n");
+      } else {
+        conn.end(JSON.stringify({ outcome: "denied", error: "Not granted." }) + "\n");
+      }
+    });
+  });
+
+  await new Promise(resolve => mockBroker.listen(socketPath, resolve));
+  try {
+    const plain = await unwrapViaAuthSocket({
+      socketPath,
+      keyName: "chrome-ops-mcp",
+      data: "WRAPPED_OK",
+      aad: "chrome-ops-mcp:hop-token",
+      backoffMs: [],
+    });
+    assert.equal(plain, expectedPlain);
+    assert.equal(seen[0].op, "unwrap");
+    assert.equal(seen[0].name, "chrome-ops-mcp");
+    assert.equal(seen[0].aad, "chrome-ops-mcp:hop-token");
+
+    await assert.rejects(
+      () => unwrapViaAuthSocket({ socketPath, keyName: "chrome-ops-mcp", data: "WRAPPED_BAD", aad: "chrome-ops-mcp:hop-token", backoffMs: [] }),
+      /denied.*Not granted/,
+    );
+  } finally {
+    await new Promise(resolve => mockBroker.close(resolve));
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

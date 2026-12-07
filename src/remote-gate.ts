@@ -1,6 +1,7 @@
 import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify as cryptoVerify } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { connect as netConnect } from "node:net";
 import { pathToFileURL } from "node:url";
 import { MAX_BODY_BYTES, REMOTE_SERVER_VERSION, sha256Hex } from "./remote-http.js";
 
@@ -660,7 +661,103 @@ export function createRemoteGateServer(options: RemoteGateOptions = {}): Server 
   });
 }
 
-export function startRemoteGateServer(): Server {
+export const DEFAULT_AUTH_KEY_NAME = "chrome-ops-mcp";
+export const DEFAULT_UPSTREAM_TOKEN_AAD = "chrome-ops-mcp:hop-token";
+const AUTH_RETRY_BACKOFF_MS = [500, 1000, 2000];
+const AUTH_DOWN_MESSAGE = "The authentication module is not running.";
+const MAX_AUTH_REPLY_BYTES = 64 * 1024;
+
+class AuthModuleDownError extends Error {}
+
+function unwrapOnce(
+  socketPath: string,
+  request: { op: "unwrap"; name: string; data: string; aad: string },
+  timeoutMs: number,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const sock = netConnect(socketPath);
+    let buf = "";
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+    const fail = (err: Error) => {
+      sock.destroy();
+      finish(() => reject(err));
+    };
+    sock.setTimeout(timeoutMs, () => fail(new AuthModuleDownError("auth module: timed out")));
+    sock.on("connect", () => sock.write(`${JSON.stringify(request)}\n`));
+    sock.on("data", chunk => {
+      buf += chunk.toString("utf8");
+      if (Buffer.byteLength(buf, "utf8") > MAX_AUTH_REPLY_BYTES) {
+        fail(new Error("auth module: reply too large"));
+      }
+    });
+    sock.on("error", (err: NodeJS.ErrnoException) => {
+      fail(
+        err.code === "ENOENT" || err.code === "ECONNREFUSED"
+          ? new AuthModuleDownError(`auth module: socket unavailable (${err.code})`)
+          : err,
+      );
+    });
+    sock.on("close", () => {
+      finish(() => {
+        let res: { outcome?: string; error?: string; data?: string };
+        try {
+          res = JSON.parse(buf.split("\n")[0] ?? "") as { outcome?: string; error?: string; data?: string };
+        } catch {
+          reject(new Error("auth module: unreadable answer"));
+          return;
+        }
+        if (res.outcome === "granted" && typeof res.data === "string") {
+          const plain = Buffer.from(res.data, "base64").toString("utf8").trim();
+          if (!plain) {
+            reject(new Error("auth module: unwrapped token is empty"));
+            return;
+          }
+          resolve(plain);
+          return;
+        }
+        if (res.error === AUTH_DOWN_MESSAGE) {
+          reject(new AuthModuleDownError(`auth module: ${AUTH_DOWN_MESSAGE}`));
+          return;
+        }
+        reject(new Error(`auth module: ${res.outcome ?? "no outcome"}${res.error ? ` (${res.error})` : ""}`));
+      });
+    });
+  });
+}
+
+/** Unwraps an AES-256-GCM blob in memory via an auth-mediation Unix socket (zero plaintext on disk). */
+export async function unwrapViaAuthSocket(opts: {
+  socketPath: string;
+  keyName?: string;
+  data: string;
+  aad?: string;
+  timeoutMs?: number;
+  backoffMs?: number[];
+}): Promise<string> {
+  const backoff = opts.backoffMs ?? AUTH_RETRY_BACKOFF_MS;
+  const timeoutMs = opts.timeoutMs ?? 10_000;
+  const request = {
+    op: "unwrap" as const,
+    name: opts.keyName?.trim() || DEFAULT_AUTH_KEY_NAME,
+    data: opts.data.trim(),
+    aad: opts.aad ?? DEFAULT_UPSTREAM_TOKEN_AAD,
+  };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await unwrapOnce(opts.socketPath, request, timeoutMs);
+    } catch (err) {
+      if (!(err instanceof AuthModuleDownError) || attempt >= backoff.length) throw err;
+      await new Promise(r => setTimeout(r, backoff[attempt]));
+    }
+  }
+}
+
+export async function startRemoteGateServer(): Promise<Server> {
   const host = process.env.CHROME_OPS_GATE_HOST ?? DEFAULT_GATE_HOST;
   const port = Number(process.env.CHROME_OPS_GATE_PORT ?? DEFAULT_GATE_PORT);
   const allowUnauth = process.env.CHROME_OPS_ALLOW_UNAUTHENTICATED === "1";
@@ -670,16 +767,26 @@ export function startRemoteGateServer(): Server {
     (process.env.CHROME_OPS_ACCESS_AUD ?? "").trim() &&
     (process.env.CHROME_OPS_GATE_ALLOWED_CLIENTS ?? "").trim(),
   );
-  const hasUpstreamToken = Boolean(
-    (process.env.CHROME_OPS_UPSTREAM_TOKEN ?? "").trim() ||
-    (process.env.CHROME_OPS_UPSTREAM_TOKEN_FILE ?? "").trim(),
-  );
+  const directUpstream = (process.env.CHROME_OPS_UPSTREAM_TOKEN ?? "").trim();
+  const fileUpstream = (process.env.CHROME_OPS_UPSTREAM_TOKEN_FILE ?? "").trim();
+  const authSock = (process.env.CHROME_OPS_AUTH_SOCK ?? "").trim();
+  const wrappedUpstream = (process.env.CHROME_OPS_UPSTREAM_TOKEN_WRAPPED ?? "").trim();
+  const hasUpstreamToken = Boolean(directUpstream || fileUpstream || (authSock && wrappedUpstream));
   if (!allowUnauth && ((!hasBearer && !hasOAuth) || !hasUpstreamToken)) {
     throw new Error(
-      "chrome-ops-gate requires configured auth (OAuth Access + allowed clients, or CHROME_OPS_GATE_TOKEN_SHA256) and upstream token (CHROME_OPS_UPSTREAM_TOKEN[_FILE]) (fail-closed; set CHROME_OPS_ALLOW_UNAUTHENTICATED=1 only for local tests)",
+      "chrome-ops-gate requires configured auth (OAuth Access + allowed clients, or CHROME_OPS_GATE_TOKEN_SHA256) and upstream token (CHROME_OPS_UPSTREAM_TOKEN[_FILE] or CHROME_OPS_AUTH_SOCK + CHROME_OPS_UPSTREAM_TOKEN_WRAPPED) (fail-closed; set CHROME_OPS_ALLOW_UNAUTHENTICATED=1 only for local tests)",
     );
   }
-  const server = createRemoteGateServer({ host, port });
+  let upstreamToken: string | undefined;
+  if (!directUpstream && !fileUpstream && authSock && wrappedUpstream) {
+    upstreamToken = await unwrapViaAuthSocket({
+      socketPath: authSock,
+      keyName: process.env.CHROME_OPS_AUTH_KEY_NAME ?? DEFAULT_AUTH_KEY_NAME,
+      data: wrappedUpstream,
+      aad: process.env.CHROME_OPS_UPSTREAM_TOKEN_AAD ?? DEFAULT_UPSTREAM_TOKEN_AAD,
+    });
+  }
+  const server = createRemoteGateServer({ host, port, ...(upstreamToken !== undefined ? { upstreamToken } : {}) });
   server.listen(port, host, () => {
     const addr = server.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : port;
@@ -689,5 +796,8 @@ export function startRemoteGateServer(): Server {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  startRemoteGateServer();
+  startRemoteGateServer().catch(err => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
 }
