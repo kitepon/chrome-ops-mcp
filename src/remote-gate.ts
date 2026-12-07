@@ -455,12 +455,13 @@ export function createRemoteGateServer(options: RemoteGateOptions = {}): Server 
         ...(publicUrl.protocol === "https:" ? ["Secure"] : []),
       ].join("; ");
       const html = renderConsentPage({ clientId, redirectUri, scope, subject, csrf });
-      const redirectOrigin = new URL(redirectUri).origin;
+      const redirectUrl = new URL(redirectUri);
+      const formAction = redirectUrl.protocol === "https:" ? "'self' https:" : `'self' ${redirectUrl.origin}`;
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-store",
         "x-frame-options": "DENY",
-        "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${redirectOrigin}; frame-ancestors 'none'`,
+        "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'`,
         "set-cookie": cookieFlags,
       });
       res.end(html);
