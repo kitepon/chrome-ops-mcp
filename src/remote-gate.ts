@@ -532,11 +532,18 @@ export function createRemoteGateServer(options: RemoteGateOptions = {}): Server 
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+export function startRemoteGateServer(): Server {
   const host = process.env.CHROME_OPS_GATE_HOST ?? DEFAULT_GATE_HOST;
   const port = Number(process.env.CHROME_OPS_GATE_PORT ?? DEFAULT_GATE_PORT);
   const server = createRemoteGateServer({ host, port });
   server.listen(port, host, () => {
-    console.error(`Chrome Ops OAuth Gate listening on http://${host}:${port} (upstream: ${process.env.CHROME_OPS_UPSTREAM_URL ?? DEFAULT_UPSTREAM_URL})`);
+    const addr = server.address();
+    const actualPort = typeof addr === "object" && addr ? addr.port : port;
+    console.error(`Chrome Ops OAuth Gate listening on http://${host}:${actualPort} (upstream: ${process.env.CHROME_OPS_UPSTREAM_URL ?? DEFAULT_UPSTREAM_URL})`);
   });
+  return server;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  startRemoteGateServer();
 }

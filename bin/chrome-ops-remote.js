@@ -1,2 +1,3 @@
 #!/usr/bin/env node
-import "../dist/remote-http.js";
+import { startRemoteHttpServer } from "../dist/remote-http.js";
+startRemoteHttpServer();

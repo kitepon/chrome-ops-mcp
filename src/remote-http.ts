@@ -551,11 +551,18 @@ export function createRemoteHttpServer(options: RemoteHttpOptions = {}): Server 
   });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+export function startRemoteHttpServer(): Server {
   const host = process.env.CHROME_OPS_REMOTE_HOST ?? DEFAULT_REMOTE_HOST;
   const port = Number(process.env.CHROME_OPS_REMOTE_PORT ?? DEFAULT_REMOTE_PORT);
   const server = createRemoteHttpServer({ host, port });
   server.listen(port, host, () => {
-    console.error(`Chrome Ops Remote MCP listening on http://${host}:${port}/mcp (health: /health)`);
+    const addr = server.address();
+    const actualPort = typeof addr === "object" && addr ? addr.port : port;
+    console.error(`Chrome Ops Remote MCP listening on http://${host}:${actualPort}/mcp (health: /health)`);
   });
+  return server;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  startRemoteHttpServer();
 }
