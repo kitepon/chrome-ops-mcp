@@ -115,6 +115,10 @@ test("OAuth 2.1 PKCE S256 + RFC 9728 + RFC 8707 + CF Access + no token passthrou
     assert.equal(consentRes.status, 200);
     assert.equal(consentRes.headers["x-frame-options"], "DENY");
     assert.equal(consentRes.headers["cache-control"], "no-store");
+    assert.ok(
+      consentRes.headers["content-security-policy"]?.includes("form-action 'self' https://gemini.google.com"),
+      "CSP form-action must allow exact redirect_uri origin so Chromium allows 302 redirect after POST",
+    );
     const csrfMatch = consentRes.text.match(/name="csrf" value="([^"]+)"/);
     assert.ok(csrfMatch, "consent page must include one-time CSRF token");
     const csrf = csrfMatch[1];
