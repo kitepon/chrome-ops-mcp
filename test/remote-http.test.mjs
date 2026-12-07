@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import http from "node:http";
 import { once } from "node:events";
 import {
@@ -248,3 +249,32 @@ test("post-navigation 3xx redirect to private IP closes tab and returns ssrf_red
     server.close();
   }
 });
+
+for (const [bin, envKey] of [
+  ["bin/chrome-ops-remote.js", "CHROME_OPS_REMOTE_PORT"],
+  ["bin/chrome-ops-gate.js", "CHROME_OPS_GATE_PORT"],
+]) {
+  test(`spawning ${bin} actually binds and serves GET /health`, async () => {
+    const child = spawn(process.execPath, [bin], {
+      env: { ...process.env, [envKey]: "0" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      const port = await new Promise((resolve, reject) => {
+        let stderr = "";
+        const timer = setTimeout(() => reject(new Error(`timeout waiting for ${bin}: ${stderr}`)), 8000);
+        child.stderr.on("data", chunk => {
+          stderr += chunk.toString();
+          const m = stderr.match(/http:\/\/127\.0\.0\.1:(\d+)/);
+          if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+        });
+        child.once("exit", code => { clearTimeout(timer); reject(new Error(`${bin} exited early (${code}): ${stderr}`)); });
+      });
+      const res = await rawHttpRequest(port, { path: "/health" });
+      assert.equal(res.status, 200);
+      assert.equal(JSON.parse(res.text).ok, true);
+    } finally {
+      child.kill();
+    }
+  });
+}

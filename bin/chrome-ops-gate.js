@@ -1,2 +1,3 @@
 #!/usr/bin/env node
-import "../dist/remote-gate.js";
+import { startRemoteGateServer } from "../dist/remote-gate.js";
+startRemoteGateServer();
