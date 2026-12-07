@@ -517,7 +517,11 @@ async function dispatch(method, p) {
   if (Number.isInteger(p.tabId) && auditTabs.has(p.tabId)) throw new Error("Audit tabs are private to their read request");
   switch (method) {
     case "audit.read": return auditRead(p);
-    case "tabs.list": return (await chrome.tabs.query({})).map(t => ({ id:t.id, title:t.title, url:t.url, active:t.active, windowId:t.windowId }));
+    case "tabs.list": return (await chrome.tabs.query({})).map(t => ({ id:t.id, title:t.title, url:t.url, active:t.active, windowId:t.windowId, incognito:Boolean(t.incognito) }));
+    case "tabs.get": {
+      const t = await chrome.tabs.get(p.tabId);
+      return { id:t.id, title:t.title || "", url:t.url || "", pendingUrl:t.pendingUrl || "", active:Boolean(t.active), windowId:t.windowId, incognito:Boolean(t.incognito) };
+    }
     case "tabs.activate": await chrome.tabs.update(p.tabId, { active:true }); return { ok:true };
     case "tabs.open": {
       const url = assertExternalPageUrl(p.url ?? "about:blank", { allowBlank:true });
@@ -562,6 +566,12 @@ async function dispatch(method, p) {
         }
       }
       return { tabId:p.tabId, url:current.url || url, title:current.title || "", frameId:nav?.frameId ?? null };
+    }
+    case "page.reload": {
+      await assertOperableTab(p.tabId, { allowBlank:false });
+      await ensureAttached(p.tabId);
+      await chrome.debugger.sendCommand({ tabId:p.tabId }, "Page.reload", { ignoreCache:p.ignoreCache ?? false });
+      return { reloading:true, tabId:p.tabId };
     }
     case "page.snapshot": {
       await assertOperableTab(p.tabId, { allowBlank:true });
