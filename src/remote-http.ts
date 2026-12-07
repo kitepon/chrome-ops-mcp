@@ -174,6 +174,31 @@ async function callBridgeSafe(bridge: RemoteBridgeLike, method: string, params?:
   }
 }
 
+async function assertRemoteTabAllowed(
+  bridge: RemoteBridgeLike,
+  tabId: number,
+  options: { allowBlank?: boolean; allowPrivateHosts?: readonly string[]; dnsLookup?: DnsLookupFn },
+): Promise<{ ok: true } | { ok: false; code: string; message: string }> {
+  const tabRes = await callBridgeSafe(bridge, "tabs.get", { tabId });
+  if (!tabRes.ok) return { ok: false, code: tabRes.code, message: tabRes.message };
+  const tab = tabRes.value as { url?: string; pendingUrl?: string; incognito?: boolean };
+  if (tab?.incognito) {
+    return { ok: false, code: "incognito_blocked", message: "Remote operations are refused on incognito tabs" };
+  }
+  const urls = [tab?.url, tab?.pendingUrl].filter((u): u is string => typeof u === "string" && u.length > 0);
+  if (urls.length === 0) {
+    return { ok: false, code: "ssrf_blocked", message: "Target tab has no operable public HTTP(S) URL" };
+  }
+  for (const u of urls) {
+    try {
+      await assertRemoteNavigationUrlWithDns(u, options);
+    } catch (err) {
+      return { ok: false, code: "ssrf_blocked", message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+  return { ok: true };
+}
+
 export function createRemoteMcpServer(
   bridge: RemoteBridgeLike,
   options: { allowPrivateHosts?: readonly string[]; dnsLookup?: DnsLookupFn } = {},
@@ -200,13 +225,25 @@ export function createRemoteMcpServer(
   server.registerTool(
     "tabs_list",
     {
-      description: "List open Chrome tabs with their tabId, URL, title, and active state.",
+      description: "List open public HTTP(S) Chrome tabs with their tabId, URL, title, and active state (incognito and private/internal tabs are omitted).",
       inputSchema: {},
       annotations: readOnly,
     },
     async () => {
       const res = await callBridgeSafe(bridge, "tabs.list");
-      return res.ok ? textResult(res.value) : errorResult(res.code, res.message);
+      if (!res.ok) return errorResult(res.code, res.message);
+      const list = Array.isArray(res.value) ? res.value : [];
+      const filtered = list.filter(item => {
+        const t = item as { url?: string; incognito?: boolean };
+        if (t?.incognito || typeof t?.url !== "string") return false;
+        try {
+          assertRemoteNavigationUrl(t.url, { allowBlank: true, allowPrivateHosts: options.allowPrivateHosts });
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      return textResult(filtered);
     },
   );
 
@@ -256,6 +293,12 @@ export function createRemoteMcpServer(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async ({ tabId }) => {
+      const check = await assertRemoteTabAllowed(bridge, tabId, {
+        allowBlank: true,
+        allowPrivateHosts: options.allowPrivateHosts,
+        dnsLookup: options.dnsLookup,
+      });
+      if (!check.ok) return errorResult(check.code, check.message);
       const res = await callBridgeSafe(bridge, "tabs.activate", { tabId });
       return res.ok ? textResult(res.value) : errorResult(res.code, res.message);
     },
@@ -269,6 +312,12 @@ export function createRemoteMcpServer(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     async ({ tabId }) => {
+      const check = await assertRemoteTabAllowed(bridge, tabId, {
+        allowBlank: true,
+        allowPrivateHosts: options.allowPrivateHosts,
+        dnsLookup: options.dnsLookup,
+      });
+      if (!check.ok) return errorResult(check.code, check.message);
       const res = await callBridgeSafe(bridge, "tabs.close", { tabId });
       return res.ok ? textResult(res.value) : errorResult(res.code, res.message);
     },
@@ -314,7 +363,7 @@ export function createRemoteMcpServer(
   server.registerTool(
     "page_reload",
     {
-      description: "Reload an inspected tab.",
+      description: "Reload an inspected public HTTP(S) tab.",
       inputSchema: {
         tabId: z.number().int(),
         ignoreCache: z.boolean().optional(),
@@ -322,7 +371,13 @@ export function createRemoteMcpServer(
       annotations: writePage,
     },
     async ({ tabId, ignoreCache }) => {
-      const res = await callBridgeSafe(bridge, "devtools.reload", { tabId, ignoreCache });
+      const check = await assertRemoteTabAllowed(bridge, tabId, {
+        allowBlank: false,
+        allowPrivateHosts: options.allowPrivateHosts,
+        dnsLookup: options.dnsLookup,
+      });
+      if (!check.ok) return errorResult(check.code, check.message);
+      const res = await callBridgeSafe(bridge, "page.reload", { tabId, ignoreCache });
       return res.ok ? textResult(res.value) : errorResult(res.code, res.message);
     },
   );
@@ -339,6 +394,12 @@ export function createRemoteMcpServer(
       annotations: readPage,
     },
     async args => {
+      const check = await assertRemoteTabAllowed(bridge, args.tabId, {
+        allowBlank: false,
+        allowPrivateHosts: options.allowPrivateHosts,
+        dnsLookup: options.dnsLookup,
+      });
+      if (!check.ok) return errorResult(check.code, check.message);
       const res = await callBridgeSafe(bridge, "page.snapshot", args);
       return res.ok ? textResult(res.value) : errorResult(res.code, res.message);
     },
@@ -364,6 +425,12 @@ export function createRemoteMcpServer(
       annotations: writePage,
     },
     async args => {
+      const check = await assertRemoteTabAllowed(bridge, args.tabId, {
+        allowBlank: false,
+        allowPrivateHosts: options.allowPrivateHosts,
+        dnsLookup: options.dnsLookup,
+      });
+      if (!check.ok) return errorResult(check.code, check.message);
       const res = await callBridgeSafe(bridge, "page.interact", args);
       return res.ok ? textResult(res.value) : errorResult(res.code, res.message);
     },
@@ -382,6 +449,12 @@ export function createRemoteMcpServer(
       annotations: readPage,
     },
     async args => {
+      const check = await assertRemoteTabAllowed(bridge, args.tabId, {
+        allowBlank: false,
+        allowPrivateHosts: options.allowPrivateHosts,
+        dnsLookup: options.dnsLookup,
+      });
+      if (!check.ok) return errorResult(check.code, check.message);
       const res = await callBridgeSafe(bridge, "page.screenshot", {
         ...args,
         format: args.format ?? "jpeg",
@@ -554,7 +627,11 @@ export function createRemoteHttpServer(options: RemoteHttpOptions = {}): Server 
 export function startRemoteHttpServer(): Server {
   const host = process.env.CHROME_OPS_REMOTE_HOST ?? DEFAULT_REMOTE_HOST;
   const port = Number(process.env.CHROME_OPS_REMOTE_PORT ?? DEFAULT_REMOTE_PORT);
-  const server = createRemoteHttpServer({ host, port });
+  const tokenSha256 = (process.env.CHROME_OPS_TOKEN_SHA256 ?? "").trim().toLowerCase();
+  if (!tokenSha256 && process.env.CHROME_OPS_ALLOW_UNAUTHENTICATED !== "1") {
+    throw new Error("CHROME_OPS_TOKEN_SHA256 is required (fail-closed; set CHROME_OPS_ALLOW_UNAUTHENTICATED=1 only for local tests)");
+  }
+  const server = createRemoteHttpServer({ host, port, tokenSha256 });
   server.listen(port, host, () => {
     const addr = server.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : port;

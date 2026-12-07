@@ -12,6 +12,9 @@ import {
 
 function createFakeBridge(overrides = {}) {
   const calls = [];
+  const tabMap = new Map(
+    (overrides.tabs ?? [{ id: 1, url: "https://example.com/", title: "Ex", active: true, incognito: false }]).map(t => [t.id, t]),
+  );
   return {
     calls,
     async status() {
@@ -20,10 +23,17 @@ function createFakeBridge(overrides = {}) {
     async call(method, params) {
       calls.push({ method, params });
       if (overrides.call) return overrides.call(method, params);
-      if (method === "tabs.list") return [{ id: 1, url: "https://example.com/", title: "Ex", active: true }];
+      if (method === "tabs.list") return [...tabMap.values()];
+      if (method === "tabs.get") {
+        const t = tabMap.get(params.tabId);
+        if (!t) throw new Error(`No tab ${params.tabId}`);
+        return { pendingUrl: "", incognito: false, ...t };
+      }
       if (method === "tabs.open") return { tabId: 2, windowId: 1, url: params.url, title: "", active: Boolean(params.active) };
       if (method === "tabs.close") return { closed: true, tabId: params.tabId };
       if (method === "page.navigate") return { tabId: params.tabId, url: params.url, title: "Nav", frameId: "f1" };
+      if (method === "page.reload") return { reloading: true, tabId: params.tabId };
+      if (method === "page.snapshot") return { tabId: params.tabId, url: "https://example.com/", title: "Ex", text: "ok", interactive: [] };
       if (method === "page.screenshot") return { tabId: params.tabId, mime: "image/jpeg", base64: "ZmFrZS1qcGVn" };
       return { ok: true };
     },
@@ -250,13 +260,74 @@ test("post-navigation 3xx redirect to private IP closes tab and returns ssrf_red
   }
 });
 
+test("SEC-191: enforces private-address and incognito checks on read/operate/reload/tab tools and filters tabs_list", async () => {
+  const bridge = createFakeBridge({
+    tabs: [
+      { id: 1, url: "https://example.com/", title: "Public", active: true, incognito: false },
+      { id: 2, url: "http://192.168.1.2/admin", title: "LAN", active: false, incognito: false },
+      { id: 3, url: "https://example.com/private", title: "Incog", active: false, incognito: true },
+      { id: 4, url: "chrome://settings/", title: "Chrome", active: false, incognito: false },
+    ],
+  });
+  const server = createRemoteHttpServer({
+    bridge,
+    dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = server.address().port;
+
+  try {
+    // tabs_list omits LAN, incognito, and chrome:// tabs
+    const listRes = await mcpPost(port, null, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tabs_list", arguments: {} } });
+    const tabs = JSON.parse(listRes.json.result.content[0].text);
+    assert.deepEqual(tabs.map(t => t.id), [1]);
+
+    // Every read/operate/reload/tab tool refuses LAN tab (2), incognito tab (3), and chrome:// tab (4)
+    const callsToTest = [
+      ["page_snapshot", tabId => ({ tabId })],
+      ["page_interact", tabId => ({ tabId, action: "press", key: "Enter" })],
+      ["page_screenshot", tabId => ({ tabId })],
+      ["page_reload", tabId => ({ tabId })],
+      ["tab_activate", tabId => ({ tabId })],
+      ["tab_close", tabId => ({ tabId })],
+    ];
+    for (const [toolName, makeArgs] of callsToTest) {
+      for (const [tabId, expectedCode] of [[2, "ssrf_blocked"], [3, "incognito_blocked"], [4, "ssrf_blocked"]]) {
+        const before = bridge.calls.length;
+        const r = await mcpPost(port, null, { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: toolName, arguments: makeArgs(tabId) } });
+        assert.equal(r.json.result.isError, true, `${toolName} should fail on tab ${tabId}`);
+        assert.equal(JSON.parse(r.json.result.content[0].text).error, expectedCode);
+        // Only tabs.get was called; the underlying operation was never dispatched
+        assert.deepEqual(bridge.calls.slice(before).map(c => c.method), ["tabs.get"]);
+      }
+    }
+
+    // Public tab (1) still succeeds cleanly (no session lock after refusals)
+    const okReload = await mcpPost(port, null, { jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "page_reload", arguments: { tabId: 1 } } });
+    assert.equal(okReload.json.result.isError, undefined);
+    assert.ok(bridge.calls.some(c => c.method === "page.reload" && c.params.tabId === 1));
+  } finally {
+    server.close();
+  }
+});
+
 for (const [bin, envKey] of [
   ["bin/chrome-ops-remote.js", "CHROME_OPS_REMOTE_PORT"],
   ["bin/chrome-ops-gate.js", "CHROME_OPS_GATE_PORT"],
 ]) {
-  test(`spawning ${bin} actually binds and serves GET /health`, async () => {
+  test(`SEC-192: ${bin} fails closed when auth env vars are unset, and binds when configured`, async () => {
+    // Fail-closed check: without auth env vars (and without CHROME_OPS_ALLOW_UNAUTHENTICATED=1), must exit non-zero
+    const failChild = spawn(process.execPath, [bin], {
+      env: { PATH: process.env.PATH, [envKey]: "0" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const exitCode = await new Promise(resolve => failChild.once("exit", resolve));
+    assert.notEqual(exitCode, 0, `${bin} must fail closed when auth env is unset`);
+
+    // Configured check: with CHROME_OPS_ALLOW_UNAUTHENTICATED=1 (local test opt-in), binds and serves /health
     const child = spawn(process.execPath, [bin], {
-      env: { ...process.env, [envKey]: "0" },
+      env: { PATH: process.env.PATH, [envKey]: "0", CHROME_OPS_ALLOW_UNAUTHENTICATED: "1" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     try {

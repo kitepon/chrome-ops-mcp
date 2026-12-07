@@ -106,13 +106,64 @@ test("OAuth 2.1 PKCE S256 + RFC 9728 + RFC 8707 + CF Access + no token passthrou
     }).toString();
 
     assert.equal((await req(gatePort, { path: `/authorize?${authQs}` })).status, 401);
-    const authRes = await req(gatePort, {
+
+    // SEC-190: GET /authorize must render consent HTML (200) and NEVER auto-issue a code on GET
+    const consentRes = await req(gatePort, {
       path: `/authorize?${authQs}`,
       headers: { "cf-access-jwt-assertion": "valid-cf-jwt" },
+    });
+    assert.equal(consentRes.status, 200);
+    assert.equal(consentRes.headers["x-frame-options"], "DENY");
+    assert.equal(consentRes.headers["cache-control"], "no-store");
+    const csrfMatch = consentRes.text.match(/name="csrf" value="([^"]+)"/);
+    assert.ok(csrfMatch, "consent page must include one-time CSRF token");
+    const csrf = csrfMatch[1];
+    const setCookie = Array.isArray(consentRes.headers["set-cookie"]) ? consentRes.headers["set-cookie"][0] : consentRes.headers["set-cookie"];
+    assert.ok(setCookie && setCookie.includes(`chrome_ops_csrf=${csrf}`), "consent page must set HttpOnly CSRF cookie");
+
+    // Boundary: POST /authorize without CSRF cookie or with mismatched CSRF is refused (403)
+    const badPostBody = new URLSearchParams({ csrf, decision: "approve" }).toString();
+    const noCookiePost = await req(gatePort, {
+      method: "POST",
+      path: "/authorize",
+      headers: {
+        "cf-access-jwt-assertion": "valid-cf-jwt",
+        "content-type": "application/x-www-form-urlencoded",
+        "content-length": Buffer.byteLength(badPostBody),
+      },
+      body: badPostBody,
+    });
+    assert.equal(noCookiePost.status, 403);
+
+    // Normal: POST /authorize with matching one-time CSRF + cookie issues code
+    const authRes = await req(gatePort, {
+      method: "POST",
+      path: "/authorize",
+      headers: {
+        "cf-access-jwt-assertion": "valid-cf-jwt",
+        cookie: `chrome_ops_csrf=${csrf}`,
+        "content-type": "application/x-www-form-urlencoded",
+        "content-length": Buffer.byteLength(badPostBody),
+      },
+      body: badPostBody,
     });
     assert.equal(authRes.status, 302);
     const code = new URL(authRes.headers.location).searchParams.get("code");
     assert.ok(code);
+
+    // Boundary: replaying the same one-time CSRF token fails (403)
+    const replayPost = await req(gatePort, {
+      method: "POST",
+      path: "/authorize",
+      headers: {
+        "cf-access-jwt-assertion": "valid-cf-jwt",
+        cookie: `chrome_ops_csrf=${csrf}`,
+        "content-type": "application/x-www-form-urlencoded",
+        "content-length": Buffer.byteLength(badPostBody),
+      },
+      body: badPostBody,
+    });
+    assert.equal(replayPost.status, 403);
 
     // Exchange code with PKCE verifier -> access_token
     const tokenBody = new URLSearchParams({
