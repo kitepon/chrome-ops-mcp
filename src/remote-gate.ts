@@ -1,0 +1,542 @@
+import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify as cryptoVerify } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { pathToFileURL } from "node:url";
+import { MAX_BODY_BYTES, REMOTE_SERVER_VERSION, sha256Hex } from "./remote-http.js";
+
+export const DEFAULT_GATE_HOST = "127.0.0.1";
+export const DEFAULT_GATE_PORT = 32147;
+export const DEFAULT_UPSTREAM_URL = "http://127.0.0.1:32148";
+
+const CODE_TTL_MS = 5 * 60 * 1000;
+const ACCESS_TTL_MS = 60 * 60 * 1000;
+const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const JWKS_TTL_MS = 10 * 60 * 1000;
+
+export interface StaticOAuthClient {
+  clientId: string;
+  redirectUris: string[];
+}
+
+export interface AccessJwtConfig {
+  teamDomain: string;
+  aud: string;
+  emails?: string[];
+  /** Injectable verifier for unit tests. */
+  verifyJwt?: (jwt: string) => Promise<string>;
+}
+
+export interface RemoteGateOptions {
+  host?: string;
+  port?: number;
+  publicUrl?: string;
+  upstreamUrl?: string;
+  /** Per-hop Bearer token sent ONLY to MacBook chrome-ops-remote (never the client's OAuth token). */
+  upstreamToken?: string;
+  /** Optional 64-hex SHA-256 digest for direct Bearer auth on /mcp. */
+  gateTokenSha256?: string;
+  /** Pre-registered static OAuth clients (no open DCR). */
+  allowedClients?: StaticOAuthClient[];
+  access?: AccessJwtConfig;
+  upstreamTimeoutMs?: number;
+}
+
+interface AuthCodeRecord {
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  resource: string;
+  scope: string;
+  subject: string;
+  expiresAt: number;
+}
+
+interface TokenRecord {
+  clientId: string;
+  resource: string;
+  scope: string;
+  subject: string;
+  expiresAt: number;
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown, extraHeaders: Record<string, string> = {}) {
+  if (res.headersSent) return;
+  res.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    ...extraHeaders,
+  });
+  res.end(JSON.stringify(body));
+}
+
+function constantTimeHexEqual(aHex: string, bHex: string): boolean {
+  if (aHex.length !== bHex.length) return false;
+  return timingSafeEqual(Buffer.from(aHex, "hex"), Buffer.from(bHex, "hex"));
+}
+
+function base64UrlDecode(segment: string): Buffer {
+  const pad = segment.length % 4 === 0 ? "" : "=".repeat(4 - (segment.length % 4));
+  return Buffer.from(segment.replace(/-/g, "+").replace(/_/g, "/") + pad, "base64");
+}
+
+function pkceS256(verifier: string): string {
+  return createHash("sha256").update(verifier, "utf8").digest("base64url");
+}
+
+function createCfAccessVerifier(cfg: AccessJwtConfig): (jwt: string) => Promise<string> {
+  if (cfg.verifyJwt) return cfg.verifyJwt;
+  const issuer = `https://${cfg.teamDomain.replace(/^https:\/\//, "").replace(/\/+$/, "")}`;
+  const certsUrl = `${issuer}/cdn-cgi/access/certs`;
+  const allowedEmails = (cfg.emails ?? []).map(e => e.toLowerCase()).filter(Boolean);
+  let cachedKeys: { fetchedAt: number; keys: Map<string, ReturnType<typeof createPublicKey>> } | null = null;
+
+  async function getKey(kid: string) {
+    const now = Date.now();
+    if (!cachedKeys || now - cachedKeys.fetchedAt > JWKS_TTL_MS || !cachedKeys.keys.has(kid)) {
+      const resp = await fetch(certsUrl, { signal: AbortSignal.timeout(5000) });
+      if (!resp.ok) throw new Error(`Failed to fetch Cloudflare Access JWKS (${resp.status})`);
+      const data = (await resp.json()) as { keys?: Array<Record<string, unknown>> };
+      const map = new Map<string, ReturnType<typeof createPublicKey>>();
+      for (const jwk of data.keys ?? []) {
+        if (typeof jwk.kid === "string") {
+          map.set(jwk.kid, createPublicKey({ key: jwk as JsonWebKey, format: "jwk" }));
+        }
+      }
+      cachedKeys = { fetchedAt: now, keys: map };
+    }
+    const key = cachedKeys.keys.get(kid);
+    if (!key) throw new Error("Unknown Cloudflare Access JWT kid");
+    return key;
+  }
+
+  return async (jwt: string) => {
+    const parts = jwt.split(".");
+    if (parts.length !== 3) throw new Error("Malformed JWT");
+    const header = JSON.parse(base64UrlDecode(parts[0]).toString("utf8")) as { alg?: string; kid?: string };
+    const payload = JSON.parse(base64UrlDecode(parts[1]).toString("utf8")) as {
+      iss?: string;
+      aud?: string | string[];
+      exp?: number;
+      nbf?: number;
+      email?: string;
+    };
+    if (header.alg !== "RS256" || !header.kid) throw new Error("Unsupported JWT alg or missing kid");
+    const pubKey = await getKey(header.kid);
+    const sig = base64UrlDecode(parts[2]);
+    const valid = cryptoVerify("RSA-SHA256", Buffer.from(`${parts[0]}.${parts[1]}`, "utf8"), pubKey, sig);
+    if (!valid) throw new Error("Invalid Cloudflare Access JWT signature");
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (typeof payload.exp !== "number" || payload.exp <= nowSec) throw new Error("Expired Cloudflare Access JWT");
+    if (typeof payload.nbf === "number" && payload.nbf > nowSec + 30) throw new Error("Not-yet-valid JWT");
+    if (payload.iss !== issuer) throw new Error("Invalid Cloudflare Access JWT issuer");
+    const auds = Array.isArray(payload.aud) ? payload.aud : typeof payload.aud === "string" ? [payload.aud] : [];
+    if (!auds.includes(cfg.aud)) throw new Error("Invalid Cloudflare Access JWT audience");
+    const email = typeof payload.email === "string" ? payload.email.toLowerCase() : "";
+    if (allowedEmails.length > 0 && !allowedEmails.includes(email)) throw new Error("Access identity not allowed");
+    return email || "owner";
+  };
+}
+
+function readRawBody(req: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (c: Buffer) => {
+      total += c.length;
+      if (total > MAX_BODY_BYTES) {
+        req.destroy();
+        reject(Object.assign(new Error("Request body too large"), { statusCode: 413 }));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function proxyHttpRequest(
+  upstreamBase: URL,
+  method: string,
+  path: string,
+  headers: Record<string, string>,
+  body: Buffer | null,
+  timeoutMs: number,
+): Promise<{ status: number; contentType: string; body: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: upstreamBase.hostname,
+        port: upstreamBase.port || 80,
+        path,
+        method,
+        headers,
+        timeout: timeoutMs,
+      },
+      res => {
+        const chunks: Buffer[] = [];
+        res.on("data", c => chunks.push(c));
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode ?? 502,
+            contentType: String(res.headers["content-type"] ?? "application/json; charset=utf-8"),
+            body: Buffer.concat(chunks),
+          }),
+        );
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error("Upstream timeout")));
+    req.on("error", reject);
+    if (body && body.length > 0) req.write(body);
+    req.end();
+  });
+}
+
+function parseStaticClientsFromEnv(raw: string | undefined): StaticOAuthClient[] {
+  if (!raw?.trim()) return [];
+  const parsed = JSON.parse(raw) as unknown;
+  if (!Array.isArray(parsed)) throw new Error("CHROME_OPS_GATE_ALLOWED_CLIENTS must be a JSON array");
+  return parsed.map(item => {
+    const obj = item as { clientId?: unknown; redirectUris?: unknown };
+    if (typeof obj?.clientId !== "string" || !obj.clientId || !Array.isArray(obj.redirectUris)) {
+      throw new Error("Each allowed client requires clientId and redirectUris[]");
+    }
+    return {
+      clientId: obj.clientId,
+      redirectUris: obj.redirectUris.filter((u): u is string => typeof u === "string" && u.length > 0),
+    };
+  });
+}
+
+function loadUpstreamToken(options: RemoteGateOptions): string {
+  if (options.upstreamToken !== undefined) return options.upstreamToken;
+  const filePath = process.env.CHROME_OPS_UPSTREAM_TOKEN_FILE?.trim();
+  if (filePath) return readFileSync(filePath, "utf8").trim();
+  return (process.env.CHROME_OPS_UPSTREAM_TOKEN ?? "").trim();
+}
+
+function isAllowedGateBindHost(host: string): boolean {
+  if (host === "127.0.0.1" || host === "::1") return true;
+  // Allow explicit Docker-gateway / LAN host IP (e.g. 172.18.0.1 or 192.168.1.2) for containerized Caddy upstream; never 0.0.0.0 / ::.
+  const parts = host.split(".").map(Number);
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+export function createRemoteGateServer(options: RemoteGateOptions = {}): Server {
+  const bindHost = options.host ?? process.env.CHROME_OPS_GATE_HOST ?? DEFAULT_GATE_HOST;
+  if (!isAllowedGateBindHost(bindHost)) {
+    throw new Error(`chrome-ops-gate must bind to loopback or an explicit private IPv4 address (got ${bindHost})`);
+  }
+
+  const publicUrl = new URL(
+    (options.publicUrl ?? process.env.CHROME_OPS_PUBLIC_URL ?? `http://127.0.0.1:${options.port ?? DEFAULT_GATE_PORT}`).replace(/\/+$/, ""),
+  );
+  const issuer = publicUrl.origin;
+  const resourceUri = `${issuer}/mcp`;
+  const upstreamBase = new URL(options.upstreamUrl ?? process.env.CHROME_OPS_UPSTREAM_URL ?? DEFAULT_UPSTREAM_URL);
+  if (upstreamBase.hostname !== "127.0.0.1" && upstreamBase.hostname !== "localhost" && upstreamBase.hostname !== "::1") {
+    throw new Error(`chrome-ops-gate upstream must be loopback only (got ${upstreamBase.hostname})`);
+  }
+  const upstreamToken = loadUpstreamToken(options);
+  const upstreamTimeoutMs = options.upstreamTimeoutMs ?? 15000;
+
+  const gateTokenSha256 = (options.gateTokenSha256 ?? process.env.CHROME_OPS_GATE_TOKEN_SHA256 ?? "").trim().toLowerCase();
+  if (gateTokenSha256 && !/^[0-9a-f]{64}$/.test(gateTokenSha256)) {
+    throw new Error("CHROME_OPS_GATE_TOKEN_SHA256 must be 64 lowercase hex characters");
+  }
+
+  const clients = new Map<string, StaticOAuthClient>();
+  for (const c of options.allowedClients ?? parseStaticClientsFromEnv(process.env.CHROME_OPS_GATE_ALLOWED_CLIENTS)) {
+    clients.set(c.clientId, c);
+  }
+
+  const accessCfg: AccessJwtConfig | undefined =
+    options.access ??
+    (process.env.CHROME_OPS_ACCESS_TEAM_DOMAIN && process.env.CHROME_OPS_ACCESS_AUD
+      ? {
+          teamDomain: process.env.CHROME_OPS_ACCESS_TEAM_DOMAIN,
+          aud: process.env.CHROME_OPS_ACCESS_AUD,
+          emails: (process.env.CHROME_OPS_ACCESS_EMAILS ?? "").split(",").map(e => e.trim()).filter(Boolean),
+        }
+      : undefined);
+  const verifyAccess = accessCfg ? createCfAccessVerifier(accessCfg) : null;
+
+  const codes = new Map<string, AuthCodeRecord>();
+  const accessTokens = new Map<string, TokenRecord>();
+  const refreshTokens = new Map<string, TokenRecord>();
+
+  function verifyClientBearer(req: IncomingMessage): { ok: true; subject: string } | { ok: false } {
+    const auth = req.headers.authorization;
+    if (typeof auth !== "string") return { ok: false };
+    const match = auth.match(/^Bearer\s+(.+)$/i);
+    if (!match) return { ok: false };
+    const presented = match[1].trim();
+    const digest = sha256Hex(presented);
+
+    const rec = accessTokens.get(digest);
+    if (rec) {
+      if (rec.expiresAt <= Date.now()) {
+        accessTokens.delete(digest);
+        return { ok: false };
+      }
+      if (rec.resource !== resourceUri) return { ok: false };
+      return { ok: true, subject: rec.subject };
+    }
+
+    if (gateTokenSha256 && constantTimeHexEqual(digest, gateTokenSha256)) {
+      return { ok: true, subject: "bearer-owner" };
+    }
+    return { ok: false };
+  }
+
+  return createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || "/", issuer);
+    const path = reqUrl.pathname;
+
+    if (req.method === "GET" && path === "/health") {
+      let macbookOnline = false;
+      let chromeConnected = false;
+      try {
+        const probe = await proxyHttpRequest(upstreamBase, "GET", "/health", { host: upstreamBase.host }, null, 1500);
+        if (probe.status === 200) {
+          const parsed = JSON.parse(probe.body.toString("utf8")) as { ok?: boolean; connected?: boolean };
+          macbookOnline = Boolean(parsed?.ok);
+          chromeConnected = Boolean(parsed?.connected);
+        }
+      } catch {
+        macbookOnline = false;
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        service: "chrome-ops-gate",
+        version: REMOTE_SERVER_VERSION,
+        macbook_online: macbookOnline,
+        chrome_connected: chromeConnected,
+      });
+    }
+
+    if (req.method === "GET" && path === "/.well-known/oauth-protected-resource") {
+      return sendJson(res, 200, {
+        resource: resourceUri,
+        authorization_servers: [issuer],
+        bearer_methods_supported: ["header"],
+      });
+    }
+
+    if (req.method === "GET" && path === "/.well-known/oauth-authorization-server") {
+      return sendJson(res, 200, {
+        issuer,
+        authorization_endpoint: `${issuer}/authorize`,
+        token_endpoint: `${issuer}/token`,
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+        token_endpoint_auth_methods_supported: ["none"],
+      });
+    }
+
+    if (path === "/register") {
+      return sendJson(res, 403, { error: "registration_not_supported", error_description: "Open DCR is disabled" });
+    }
+
+    if (req.method === "GET" && path === "/authorize") {
+      if (!verifyAccess) {
+        return sendJson(res, 503, { error: "access_not_configured", error_description: "Cloudflare Access verification is required on /authorize" });
+      }
+      const cfJwt = req.headers["cf-access-jwt-assertion"];
+      if (typeof cfJwt !== "string" || !cfJwt.trim()) {
+        return sendJson(res, 401, { error: "access_denied", error_description: "Missing Cloudflare Access assertion" });
+      }
+      let subject: string;
+      try {
+        subject = await verifyAccess(cfJwt.trim());
+      } catch (err) {
+        return sendJson(res, 401, { error: "access_denied", error_description: err instanceof Error ? err.message : "Invalid Access JWT" });
+      }
+
+      const clientId = reqUrl.searchParams.get("client_id") ?? "";
+      const redirectUri = reqUrl.searchParams.get("redirect_uri") ?? "";
+      const responseType = reqUrl.searchParams.get("response_type") ?? "";
+      const codeChallenge = reqUrl.searchParams.get("code_challenge") ?? "";
+      const codeChallengeMethod = reqUrl.searchParams.get("code_challenge_method") ?? "";
+      const state = reqUrl.searchParams.get("state") ?? "";
+      const resource = reqUrl.searchParams.get("resource") ?? resourceUri;
+      const scope = reqUrl.searchParams.get("scope") ?? "mcp";
+
+      const client = clients.get(clientId);
+      if (!client || !client.redirectUris.includes(redirectUri)) {
+        return sendJson(res, 400, { error: "invalid_client", error_description: "Unknown client_id or disallowed redirect_uri" });
+      }
+      if (responseType !== "code") {
+        return sendJson(res, 400, { error: "unsupported_response_type" });
+      }
+      if (codeChallengeMethod !== "S256" || codeChallenge.length < 43) {
+        return sendJson(res, 400, { error: "invalid_request", error_description: "PKCE S256 code_challenge is required" });
+      }
+      if (resource !== resourceUri) {
+        return sendJson(res, 400, { error: "invalid_target", error_description: "Invalid RFC 8707 resource" });
+      }
+
+      const code = randomBytes(32).toString("base64url");
+      codes.set(code, {
+        clientId,
+        redirectUri,
+        codeChallenge,
+        resource,
+        scope,
+        subject,
+        expiresAt: Date.now() + CODE_TTL_MS,
+      });
+
+      const target = new URL(redirectUri);
+      target.searchParams.set("code", code);
+      if (state) target.searchParams.set("state", state);
+      res.writeHead(302, { location: target.href, "cache-control": "no-store" });
+      res.end();
+      return;
+    }
+
+    if (req.method === "POST" && path === "/token") {
+      let raw: Buffer;
+      try {
+        raw = await readRawBody(req);
+      } catch (err) {
+        return sendJson(res, (err as { statusCode?: number })?.statusCode ?? 400, { error: "invalid_request" });
+      }
+      const params = new URLSearchParams(raw.toString("utf8"));
+      const grantType = params.get("grant_type") ?? "";
+      const clientId = params.get("client_id") ?? "";
+      const resource = params.get("resource") ?? resourceUri;
+
+      if (!clients.has(clientId)) {
+        return sendJson(res, 401, { error: "invalid_client" });
+      }
+      if (resource !== resourceUri) {
+        return sendJson(res, 400, { error: "invalid_target" });
+      }
+
+      let subject: string;
+      let scope: string;
+      if (grantType === "authorization_code") {
+        const code = params.get("code") ?? "";
+        const redirectUri = params.get("redirect_uri") ?? "";
+        const codeVerifier = params.get("code_verifier") ?? "";
+        const rec = codes.get(code);
+        codes.delete(code);
+        if (!rec || rec.expiresAt <= Date.now() || rec.clientId !== clientId || rec.redirectUri !== redirectUri || rec.resource !== resource) {
+          return sendJson(res, 400, { error: "invalid_grant" });
+        }
+        if (!codeVerifier || pkceS256(codeVerifier) !== rec.codeChallenge) {
+          return sendJson(res, 400, { error: "invalid_grant", error_description: "PKCE verification failed" });
+        }
+        subject = rec.subject;
+        scope = rec.scope;
+      } else if (grantType === "refresh_token") {
+        const rt = params.get("refresh_token") ?? "";
+        const rtHash = sha256Hex(rt);
+        const rec = refreshTokens.get(rtHash);
+        refreshTokens.delete(rtHash);
+        if (!rec || rec.expiresAt <= Date.now() || rec.clientId !== clientId || rec.resource !== resource) {
+          return sendJson(res, 400, { error: "invalid_grant" });
+        }
+        subject = rec.subject;
+        scope = rec.scope;
+      } else {
+        return sendJson(res, 400, { error: "unsupported_grant_type" });
+      }
+
+      const accessToken = randomBytes(32).toString("base64url");
+      const refreshToken = randomBytes(32).toString("base64url");
+      accessTokens.set(sha256Hex(accessToken), {
+        clientId,
+        resource,
+        scope,
+        subject,
+        expiresAt: Date.now() + ACCESS_TTL_MS,
+      });
+      refreshTokens.set(sha256Hex(refreshToken), {
+        clientId,
+        resource,
+        scope,
+        subject,
+        expiresAt: Date.now() + REFRESH_TTL_MS,
+      });
+
+      return sendJson(res, 200, {
+        access_token: accessToken,
+        token_type: "Bearer",
+        expires_in: Math.floor(ACCESS_TTL_MS / 1000),
+        refresh_token: refreshToken,
+        scope,
+      });
+    }
+
+    if (path === "/mcp") {
+      if (req.method !== "POST") {
+        return sendJson(res, 405, { jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null });
+      }
+      const auth = verifyClientBearer(req);
+      if (!auth.ok) {
+        return sendJson(
+          res,
+          401,
+          { jsonrpc: "2.0", error: { code: -32001, message: "Unauthorized" }, id: null },
+          {
+            "www-authenticate": `Bearer realm="chrome-ops-gate", resource_metadata="${issuer}/.well-known/oauth-protected-resource"`,
+          },
+        );
+      }
+
+      let raw: Buffer;
+      try {
+        raw = await readRawBody(req);
+      } catch (err) {
+        return sendJson(res, (err as { statusCode?: number })?.statusCode ?? 400, {
+          jsonrpc: "2.0",
+          error: { code: -32700, message: err instanceof Error ? err.message : "Bad request" },
+          id: null,
+        });
+      }
+
+      // Strip client OAuth token (never passthrough) and inject dedicated per-hop MacBook Bearer token.
+      const upstreamHeaders: Record<string, string> = {
+        host: upstreamBase.host,
+        "content-type": String(req.headers["content-type"] ?? "application/json"),
+        accept: String(req.headers.accept ?? "application/json, text/event-stream"),
+        "content-length": String(raw.length),
+      };
+      if (upstreamToken) {
+        upstreamHeaders.authorization = `Bearer ${upstreamToken}`;
+      }
+
+      try {
+        const upstreamRes = await proxyHttpRequest(upstreamBase, "POST", "/mcp", upstreamHeaders, raw, upstreamTimeoutMs);
+        res.writeHead(upstreamRes.status, {
+          "content-type": upstreamRes.contentType,
+          "cache-control": "no-store",
+        });
+        res.end(upstreamRes.body);
+      } catch {
+        return sendJson(res, 503, {
+          jsonrpc: "2.0",
+          error: { code: -32002, message: "macbook_offline: MacBook is asleep or reverse SSH tunnel is disconnected" },
+          id: null,
+        });
+      }
+      return;
+    }
+
+    sendJson(res, 404, { error: "not_found" });
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const host = process.env.CHROME_OPS_GATE_HOST ?? DEFAULT_GATE_HOST;
+  const port = Number(process.env.CHROME_OPS_GATE_PORT ?? DEFAULT_GATE_PORT);
+  const server = createRemoteGateServer({ host, port });
+  server.listen(port, host, () => {
+    console.error(`Chrome Ops OAuth Gate listening on http://${host}:${port} (upstream: ${process.env.CHROME_OPS_UPSTREAM_URL ?? DEFAULT_UPSTREAM_URL})`);
+  });
+}
