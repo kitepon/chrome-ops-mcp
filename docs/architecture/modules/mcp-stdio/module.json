@@ -1,0 +1,12 @@
+{
+  "title": "Local stdio MCP server",
+  "owner": "Isabel",
+  "botId": "bot-2e8ca15c",
+  "scope": "Validates MCP tool arguments (30 tools) and routes Bridge calls and developer helper operations over stdio.",
+  "provides": ["stdio MCP (30 tools)"],
+  "uses": [
+    { "module": "host", "port": "ws://127.0.0.1:32146" },
+    { "module": "helper", "port": "extension.dev.{load,reload,errors,remove}" }
+  ],
+  "source": ["src/index.ts", "src/bridge.ts", "src/protocol.ts", "bin/chrome-ops-mcp.js"]
+}

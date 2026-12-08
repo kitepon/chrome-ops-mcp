@@ -1,0 +1,9 @@
+{
+  "title": "Cross-OS setup and harness registration CLI",
+  "owner": "Isabel",
+  "botId": "bot-2e8ca15c",
+  "scope": "Provides setup, uninstall, doctor, and harness registration across macOS, Windows, and Linux.",
+  "provides": ["chrome-ops setup/uninstall/doctor/register CLI"],
+  "uses": [],
+  "source": ["scripts/"]
+}

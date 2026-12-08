@@ -1,0 +1,11 @@
+{
+  "title": "Standalone read-only account audit CLI",
+  "owner": "Isabel",
+  "botId": "bot-2e8ca15c",
+  "scope": "Non-MCP read-only CLI sending only audit.read({service}) to the local Host.",
+  "provides": ["standalone read-only audit CLI (audit.read)"],
+  "uses": [
+    { "module": "host", "port": "ws://127.0.0.1:32146" }
+  ],
+  "source": ["src/audit-read.ts", "bin/audit-read.js"]
+}
