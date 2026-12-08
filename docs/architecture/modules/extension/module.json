@@ -1,0 +1,9 @@
+{
+  "title": "MV3 Chrome Bridge extension",
+  "owner": "Isabel",
+  "botId": "bot-2e8ca15c",
+  "scope": "Owns Chrome extension APIs and CDP 1.3 (chrome.debugger); isolates auditTabs and redacts network secrets and password inputs.",
+  "provides": ["Bridge RPC (tabs/page/devtools/network/extensions/settings/audit)"],
+  "uses": [],
+  "source": ["extension/"]
+}

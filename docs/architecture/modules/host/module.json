@@ -1,0 +1,11 @@
+{
+  "title": "Persistent local WebSocket Host",
+  "owner": "Isabel",
+  "botId": "bot-2e8ca15c",
+  "scope": "Loopback-only WebSocket broker enforcing Origin checks and single-Bridge uniqueness.",
+  "provides": ["ws://127.0.0.1:32146", "ws://127.0.0.1:32145"],
+  "uses": [
+    { "module": "extension", "port": "Bridge RPC (tabs/page/devtools/network/extensions/settings/audit)" }
+  ],
+  "source": ["src/host.ts"]
+}

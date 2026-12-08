@@ -1,0 +1,9 @@
+{
+  "title": "OS native extension developer helper",
+  "owner": "Isabel",
+  "botId": "bot-2e8ca15c",
+  "scope": "Narrow OS-specific helper for unpacked-extension load/reload/errors/remove only (macOS Swift, Windows PS7, Linux unix socket).",
+  "provides": ["extension.dev.{load,reload,errors,remove}"],
+  "uses": [],
+  "source": ["src/helper.ts", "src/os/", "helper/"]
+}

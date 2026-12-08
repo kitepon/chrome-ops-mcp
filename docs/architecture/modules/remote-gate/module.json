@@ -1,0 +1,11 @@
+{
+  "title": "main-server OAuth 2.1 HTTPS gate",
+  "owner": "Isabel",
+  "botId": "bot-2e8ca15c",
+  "scope": "Always-on OAuth 2.1 + Cloudflare Access gate on main-server with in-memory auth-mediation unwrap and macbook_offline handling.",
+  "provides": ["main-server OAuth 2.1 + CF Access HTTPS gate"],
+  "uses": [
+    { "module": "remote-http", "port": "MacBook loopback HTTP MCP (10 safe tools, Bearer SHA-256)" }
+  ],
+  "source": ["src/remote-gate.ts", "bin/chrome-ops-gate.js"]
+}
