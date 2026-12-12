@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Remove the remote HTTPS entrypoints (`bin/chrome-ops-remote.js`, `bin/chrome-ops-gate.js`,
+  `src/remote-http.ts`, `src/remote-gate.ts`) and their tests. The Gemini remote
+  connection at chrome-ops.kitepon.dev was retired; the local stdio MCP is unchanged.
+
 ## 0.6.0-alpha.0
 
 - Add six contracted HTTP(S) page-operation MCP tools (`tab_open`, `tab_close`,

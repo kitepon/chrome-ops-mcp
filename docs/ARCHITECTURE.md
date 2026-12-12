@@ -36,8 +36,6 @@ Network secrets are redacted before crossing from the extension to the MCP proce
 | Component | File(s) | Responsibility | Public port / interface |
 | --- | --- | --- | --- |
 | MCP server (local stdio) | `src/index.ts` | Validates MCP tool arguments (Zod), routes Bridge calls and developer helper operations | Stdio MCP (`bin/chrome-ops-mcp.js`): 30 tools (`chrome_status`, `tabs_*`, `tab_*`, `page_*`, `devtools_*`, `console_read`, `network_*`, `websocket_messages`, `eventsource_messages`, `runtime_evaluate`, `extensions_*`, `extension_*`, `content_setting_*`) |
-| Remote OAuth 2.1 gate (`main-server`) | `src/remote-gate.ts` | Always-on loopback/private-IPv4 OAuth 2.1 gate (PKCE `S256`, RFC 9728, RFC 8707 `resource`, CF Access JWT + CSRF consent on `/authorize`, no open DCR, no client token passthrough); unwraps per-hop upstream token in memory via optional `CHROME_OPS_AUTH_SOCK` + `CHROME_OPS_UPSTREAM_TOKEN_WRAPPED` (or `CHROME_OPS_UPSTREAM_TOKEN[_FILE]`) and returns `macbook_offline` on sleep | Loopback/private-IPv4 HTTP (`bin/chrome-ops-gate.js`, `127.0.0.1:32147` or explicit private IPv4 -> upstream `127.0.0.1:32148`): `GET /health`, `GET /.well-known/oauth-*`, `GET/POST /authorize`, `POST /token`, `POST /mcp` |
-| Remote HTTP MCP (restricted) | `src/remote-http.ts` | Stateless Streamable HTTP entrypoint (`node:http`) exposing ONLY 10 safe page-operation tools with Bearer SHA-256 auth, SSRF/LAN block, tool annotations, and multimodal image block for `page_screenshot` | Loopback HTTP (`bin/chrome-ops-remote.js`, `127.0.0.1:32147` on MacBook): `POST /mcp`, `GET /health`; physically excludes `runtime_evaluate`, `devtools_*`, `network_*`, `extension_*`, `content_setting_*`, `audit.read` |
 | Bridge client | `src/bridge.ts` | Loopback WebSocket RPC client (`15s` per-call timeout) | `ws://127.0.0.1:32146` (`CHROME_OPS_HOST_URL`) |
 | Persistent Host | `src/host.ts` | Loopback-only WebSocket broker; enforces `Origin` checks and single-Bridge uniqueness | Extension port `127.0.0.1:32145`, client port `127.0.0.1:32146` |
 | Bridge extension | `extension/service-worker.js` | Owns Chrome extension APIs and CDP 1.3 (`chrome.debugger`); isolates `auditTabs`; redacts Network secrets & password inputs | Bridge RPC methods (`tabs.*`, `page.*`, `devtools.*`, `network.*`, `extensions.*`, `settings.*`, `audit.read`) |
@@ -63,16 +61,10 @@ AI / External Consumer (e.g. Claude/Codex/Cursor/Grok or BellTeam browser extern
   ▼
 src/index.ts (Zod schema validation, all 30 tools)
   ├──► src/bridge.ts ──(ws://127.0.0.1:32146, no Origin)──► src/host.ts
-  │                                                            ▲
-Remote HTTPS Consumer (e.g. Gemini Custom MCP via reverse proxy / reverse SSH tunnel)
-  │  POST /mcp (Bearer SHA-256) / GET /health
-  ▼
-src/remote-http.ts (bin/chrome-ops-remote.js, 10 safe tools only, SSRF/LAN block, image block)
-  └──► src/bridge.ts ──(ws://127.0.0.1:32146, no Origin)───────┘
-                                                               │
-                        (ws://127.0.0.1:32145, chrome-extension:// Origin, single Bridge)
-                                                               ▼
-                                                 extension/service-worker.js
+  │                                                            │
+  │                     (ws://127.0.0.1:32145, chrome-extension:// Origin, single Bridge)
+  │                                                            ▼
+  │                                              extension/service-worker.js
   │                                                ├── chrome.tabs.* (list/activate/open/close; normal window only)
   │                                                ├── chrome.debugger CDP 1.3 (attach/detach/reload/
   │                                                │     navigate/isolated-world snapshot+interact/screenshot/
